@@ -86,6 +86,41 @@ impl Molecule {
         Self::from_xyz_str(&fs::read_to_string(path)?, charge)
     }
 
+    /// The lattice translation that brings each atom into the cell, if any of them lies further than
+    /// a cell outside. The lattice sums search as far as the atoms are spread, so an atom written
+    /// down a hundred cells away, as a long simulation leaves it, would cost the memory of a
+    /// hundred cells cubed.
+    pub(crate) fn far_images(&self) -> Result<Option<Vec<[i32; 3]>>> {
+        let Some(cell) = self.cell.filter(|c| c.n_periodic() > 0) else {
+            return Ok(None);
+        };
+        let mut far = false;
+        let mut shifts = Vec::with_capacity(self.atoms.len());
+        for atom in &self.atoms {
+            let f = cell.to_fractional(atom.position)?.to_array();
+            let shift = [0, 1, 2].map(|i| if cell.pbc[i] { -f[i].floor() } else { 0.0 });
+            // A coordinate that is not a number, or as good as infinite, is refused by the SCF.
+            if shift.iter().any(|s| s.is_nan() || s.abs() > 1.0e8) {
+                return Ok(None);
+            }
+            far |= shift.iter().any(|s| !(-1.0..=1.0).contains(s));
+            shifts.push(shift.map(|s| s as i32));
+        }
+        Ok(far.then_some(shifts))
+    }
+
+    /// The molecule with [`Self::far_images`] applied. Energies, forces and frequencies are the same.
+    pub(crate) fn folded(&self) -> Result<Self> {
+        let mut out = self.clone();
+        if let (Some(shifts), Some(cell)) = (self.far_images()?, self.cell) {
+            for (atom, shift) in out.atoms.iter_mut().zip(shifts) {
+                let [a, b, c] = shift.map(f64::from);
+                atom.position += cell.to_cartesian(Vec3::new(a, b, c));
+            }
+        }
+        Ok(out)
+    }
+
     /// Parse a standard XYZ block. Coordinates are Ångström and converted to Bohr.
     pub fn from_xyz_str(text: &str, charge: f64) -> Result<Self> {
         // Windows text editors and PowerShell's `-Encoding utf8` both start a UTF-8 file with a
@@ -98,7 +133,7 @@ impl Molecule {
         let natoms = natoms_line.trim().parse::<usize>().map_err(|_| {
             Pm3Error::InvalidInput(format!("invalid XYZ atom count: {natoms_line}"))
         })?;
-        let _comment = lines.next().unwrap_or_default();
+        let comment = lines.next().unwrap_or_default();
         // Reserve for what the file can actually hold, not for what its first line claims.
         //
         // The count is the first token of an untrusted file and it used to size the allocation
@@ -130,13 +165,69 @@ impl Molecule {
             ) * ANGSTROM_TO_BOHR;
             atoms.push(Atom { z, position });
         }
+        // More lines than the count says are atoms that would be left out, or a second geometry.
+        if let Some((idx, _)) = lines.enumerate().find(|(_, l)| !l.trim().is_empty()) {
+            return Err(Pm3Error::InvalidInput(format!(
+                "XYZ line {} follows the {natoms} atoms that the first line announces; one \
+                 structure per file",
+                natoms + 3 + idx
+            )));
+        }
         Ok(Self {
             atoms,
             charge,
             multiplicity: 1,
-            cell: None,
+            cell: extended_xyz_cell(comment)?,
         })
     }
+}
+
+/// The value of `key=value` or `key="value"` in the comment line of an extended XYZ file.
+fn extended_xyz_value<'a>(comment: &'a str, key: &str) -> Option<&'a str> {
+    let lower = comment.to_ascii_lowercase();
+    let at = lower
+        .match_indices(&format!("{key}="))
+        .map(|(at, _)| at)
+        .find(|&at| at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace())?;
+    let rest = &comment[at + key.len() + 1..];
+    match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next(),
+        None => rest.split_whitespace().next(),
+    }
+}
+
+/// The cell that `Lattice="…"` and `pbc="…"` give. Without this a crystal is read as a molecule.
+fn extended_xyz_cell(comment: &str) -> Result<Option<Cell>> {
+    let Some(lattice) = extended_xyz_value(comment, "lattice") else {
+        return Ok(None);
+    };
+    let bad = |what: &str| Pm3Error::InvalidInput(format!("XYZ comment line: {what}"));
+    let h: Vec<f64> = lattice
+        .split_whitespace()
+        .map(|x| x.parse().map_err(|_| bad("Lattice must be nine numbers")))
+        .collect::<Result<_>>()?;
+    if h.len() != 9 {
+        return Err(bad("Lattice must be nine numbers"));
+    }
+    let pbc = match extended_xyz_value(comment, "pbc") {
+        None => [true; 3],
+        Some(text) => {
+            let flags: Vec<bool> = text
+                .split_whitespace()
+                .map(|x| match x.to_ascii_lowercase().as_str() {
+                    "t" | "true" | "1" => Ok(true),
+                    "f" | "false" | "0" => Ok(false),
+                    _ => Err(bad("pbc must be three times T or F")),
+                })
+                .collect::<Result<_>>()?;
+            <[bool; 3]>::try_from(flags).map_err(|_| bad("pbc must be three times T or F"))?
+        }
+    };
+    if pbc == [false; 3] {
+        return Ok(None);
+    }
+    let row = |i: usize| Vec3::new(h[3 * i], h[3 * i + 1], h[3 * i + 2]) * ANGSTROM_TO_BOHR;
+    Cell::new(row(0), row(1), row(2), pbc).map(Some)
 }
 
 fn parse_f64(token: &str, line: usize) -> Result<f64> {
@@ -147,7 +238,8 @@ fn parse_f64(token: &str, line: usize) -> Result<f64> {
 }
 
 pub fn symbol_to_z(sym: &str) -> Option<u8> {
-    if let Ok(z) = sym.parse::<u8>() {
+    // Digits alone: `+3` is a symbol of its own, not the number three.
+    if let (true, Ok(z)) = (sym.bytes().all(|b| b.is_ascii_digit()), sym.parse::<u8>()) {
         if (1..=107).contains(&z) {
             return Some(z);
         }

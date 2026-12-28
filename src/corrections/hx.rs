@@ -6,8 +6,9 @@
 //! `E_X = Σ_{X, A} a_X[X,A]·exp(b_X[X,A]·R_XA)` over halogen atoms
 //! `X ∈ {Cl, Br, I}` and acceptor atoms `A ∈ {N, O, S}` (Å, kcal/mol).
 //!
-//! PROVENANCE: J. Řezáč, P. Hobza, *Chem. Phys. Lett.* **506**, 286 (2011);
-//! parameters via MOPAC (Apache-2.0). See THIRD_PARTY_NOTICES.md.
+//! PROVENANCE: the form is that of J. Řezáč, P. Hobza, *Chem. Phys. Lett.* **506**, 286 (2011),
+//! the parameters those of P. S. Brahmkshatriya et al., *Curr. Comput. Aided Drug Des.* **9**, 118
+//! (2013), via MOPAC (Apache-2.0). See THIRD_PARTY_NOTICES.md.
 
 use super::dist_g;
 use crate::constants::{BOHR_TO_ANGSTROM, KCAL_TO_EV};
@@ -35,16 +36,17 @@ fn acceptor_index(z: u8) -> Option<usize> {
 }
 
 // a_X[halogen][acceptor] (kcal/mol) and b_X[halogen][acceptor] (Å⁻¹),
-// disp_DnX.F90 first parameter set. S entries present only for I.
+// The "D3H4X" set of disp_DnX.F90, which is table 2 of Brahmkshatriya et al. The other set there
+// belongs to PM6-DH2X, whose dispersion is a different one. S entries present only for I.
 const A_X: [[f64; 3]; 3] = [
-    [1.0489e12, 4.6783e8, 0.0],     // Cl - N, Cl - O, Cl - S
-    [1.0226e5, 9.6021e3, 0.0],      // Br - N, Br - O, Br - S
-    [1.2751e12, 6.0912e5, 1.051e6], // I - N, I - O, I - S
+    [1.049e12, 1.871e9, 0.0],    // Cl - N, Cl - O, Cl - S
+    [5.560e4, 2.160e4, 0.0],     // Br - N, Br - O, Br - S
+    [5.237e8, 2.436e6, 1.051e6], // I - N, I - O, I - S
 ];
 const B_X: [[f64; 3]; 3] = [
-    [-9.946, -6.867, 0.0],
-    [-3.236, -2.900, 0.0],
-    [-9.534, -4.154, -3.82],
+    [-9.95, -7.44, 0.0],
+    [-3.04, -3.30, 0.0],
+    [-6.77, -4.71, -3.82],
 ];
 
 /// Halogen-bond correction energy (eV), f64 entry point.
@@ -56,6 +58,40 @@ pub fn hx_energy(mol: &Molecule) -> f64 {
 /// Halogen-bond correction energy (eV), generic over the scalar.
 pub fn hx_energy_g<S: Scalar>(numbers: &[u8], pos: &[[S; 3]]) -> S {
     hx_energy_cluster_g(numbers, pos, numbers.len())
+}
+
+/// Two atoms bonded to a third are not further apart than this (Å).
+const WIDEST_ANGLE: f64 = 7.0;
+
+/// 1 for a covalent bond, 0 beyond it, with a smooth passage between 1.20 and 1.35 times the sum of
+/// the covalent radii. The Cl–N bond of nitrosyl chloride is as long as 1.14 times that sum, and the
+/// shortest contacts I···N of strong halogen bonds about 1.3 times.
+///
+/// The exponential of this correction was fitted to contacts between molecules. At the length of a
+/// bond it is worth thousands of kcal/mol (HOCl +3576), and it has nothing to correct there.
+fn bonded_g<S: Scalar>(numbers: &[u8], pos: &[[S; 3]], i: usize, j: usize) -> S {
+    let sum = super::h4::covalent_radius(numbers[i]) + super::h4::covalent_radius(numbers[j]);
+    let (on, off) = (1.20 * sum, 1.35 * sum);
+    let r = dist_g(&pos[j], &pos[i]) * BOHR_TO_ANGSTROM;
+    if r.val() >= off {
+        return S::cst(0.0);
+    }
+    if r.val() <= on {
+        return S::cst(1.0);
+    }
+    let x = (r - on) / (off - on);
+    S::cst(1.0) - (x.powi(7) * -20.0 + x.powi(6) * 70.0 + x.powi(5) * -84.0 + x.powi(4) * 35.0)
+}
+
+/// The most that one contact is raised by (kcal/mol).
+const HIGHEST: f64 = 25.0;
+
+/// The exponential, levelled off at [`HIGHEST`]. At contacts it is itself, to 1e-3 of the 12 kcal/mol
+/// of a strong halogen bond. Between those and a bond, where there is nothing that it was fitted to,
+/// it would else be a wall of hundreds of kcal/mol on the way from one to the other.
+fn levelled<S: Scalar>(e: S) -> S {
+    let x = e / HIGHEST;
+    e / (x.powi(8) + 1.0).sqrt().sqrt().sqrt()
 }
 
 /// Halogen-bond correction over an image-expanded cluster, generic over the scalar.
@@ -84,7 +120,20 @@ pub fn hx_energy_cluster_g<S: Scalar>(numbers: &[u8], pos: &[[S; 3]], n_cell: us
             if rab.val() > 8.0 {
                 continue;
             }
-            sum_kcal = sum_kcal + (rab * B_X[x][a]).exp() * a_x;
+            // Only for contacts between molecules: neither a bond nor the two ends of an angle.
+            let mut free = S::cst(1.0) - bonded_g(numbers, pos, i, j);
+            if rab.val() < WIDEST_ANGLE {
+                for k in (0..n).filter(|&k| k != i && k != j) {
+                    let near = bonded_g(numbers, pos, i, k);
+                    if near.val() > 0.0 {
+                        free = free * (S::cst(1.0) - near * bonded_g(numbers, pos, k, j));
+                    }
+                }
+            }
+            if free.val() == 0.0 {
+                continue;
+            }
+            sum_kcal = sum_kcal + levelled((rab * B_X[x][a]).exp() * a_x) * free;
         }
     }
     sum_kcal * KCAL_TO_EV

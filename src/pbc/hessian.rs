@@ -56,7 +56,6 @@ use crate::error::{Pm3Error, Result};
 use crate::integrals::{pack, pair_two_electron_g};
 use crate::linalg::{symmetric_eigen, Matrix};
 use crate::math::Vec3;
-use crate::neighbor::NeighborList;
 use crate::params::Pm3Parameters;
 use crate::pbc::ewald_hessian::ewald_atom_hessian;
 use crate::pbc::gamma::{run_gamma, PeriodicOptions, PeriodicResult};
@@ -112,6 +111,7 @@ pub fn periodic_hessian(
     options: &Pm3Options,
     periodic: &PeriodicOptions,
 ) -> Result<Matrix> {
+    let molecule = &molecule.folded()?;
     let scf = run_gamma(molecule, params, options, periodic)?;
     hessian_at(molecule, params, options, periodic, &scf)
 }
@@ -123,6 +123,7 @@ pub fn periodic_phonons(
     options: &Pm3Options,
     periodic: &PeriodicOptions,
 ) -> Result<PeriodicPhonons> {
+    let molecule = &molecule.folded()?;
     let scf = run_gamma(molecule, params, options, periodic)?;
     // The Hessian is handed to `frequencies` by reference and comes back untouched: the acoustic
     // branch is projected out of the mass-weighted copy inside, so what is stored below is the
@@ -155,14 +156,30 @@ fn hessian_at(
     scf: &PeriodicResult,
 ) -> Result<Matrix> {
     if scf.unrestricted {
-        return Err(Pm3Error::InvalidInput(
-            "the periodic analytic Hessian is restricted-only so far; an open-shell cell needs \
-             the unrestricted CPHF response, which is not wired up yet"
-                .to_string(),
-        ));
+        // The response of two spins is there for any wavevector, zero included.
+        let d = crate::pbc::dfpt::dynamical_matrix(molecule, params, options, periodic, [0.0; 3])?;
+        let n = d.matrix.rows;
+        let mut out = Matrix::zeros(n, n);
+        for i in 0..n {
+            for j in 0..n {
+                out[(i, j)] = d.matrix[(i, j)].re;
+            }
+        }
+        return Ok(out);
     }
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
+    let setup = crate::pbc::gamma::build_setup(molecule, params, periodic)?;
+    let [a, b] = crate::pbc::dfpt::gamma_images(&setup, &scf.density, None);
+    if crate::pbc::dfpt::shares_move(molecule, periodic, &setup, [&a, &b]) {
+        return crate::pbc::dfpt::by_differences(molecule, &|m| {
+            let near = Some(scf);
+            let g =
+                crate::pbc::gradient::periodic_gradient_near(m, params, options, periodic, near)?;
+            Ok(g.gradient)
+        });
+    }
+    drop(setup);
     let basis = Basis::build(molecule, params)?;
 
     // Where a Γ-point Hessian's time goes. Same discipline as `PM3_GAMMA_PROFILE`: the Ewald
@@ -264,7 +281,6 @@ pub(crate) fn skeleton(
     scf: &PeriodicResult,
     basis: &Basis,
 ) -> Result<Matrix> {
-    let cell = molecule.cell.expect("run_gamma requires a cell");
     let nat = molecule.atoms.len();
     let mut hessian = Matrix::zeros(3 * nat, 3 * nat);
 
@@ -273,9 +289,7 @@ pub(crate) fn skeleton(
         let elem = params.element(atom.z)?;
         atom_sites.push(AtomSites::build(elem).ok_or(Pm3Error::UnsupportedDOrbitals(atom.z))?);
     }
-    let cutoff = periodic.short_range_cutoff.max(periodic.switch.off);
-    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-    let list = NeighborList::build_from_positions(&positions, Some(&cell), cutoff);
+    let list = periodic.pairs(molecule);
 
     let pairs: Vec<_> = list.unique().collect();
     let blocks: Vec<Result<PairBlock>> = pairs
@@ -289,10 +303,7 @@ pub(crate) fn skeleton(
                 &[(&scf.density, 0.5)],
                 basis,
                 &atom_sites,
-                pair.a,
-                pair.b,
-                pair.dvec,
-                pair.r,
+                pair,
                 // A Γ-point Hessian, where `P(T) = P(0)` is the sampling rather than an
                 // approximation on top of it.
                 None,
@@ -326,10 +337,7 @@ pub(crate) fn pair_block(
     exchange: &[(&Matrix, f64)],
     basis: &Basis,
     atom_sites: &[AtomSites],
-    a: usize,
-    b: usize,
-    dvec_in: Vec3,
-    r: f64,
+    pair: &crate::neighbor::PairImage,
     // `P(T)` for **this** image's `(a, b)` block, oriented as the `a` and `b` arguments are.
     //
     // `None` means "use `density`'s own `(a, b)` block", which asserts `P(T) = P(0)`. That is
@@ -342,6 +350,7 @@ pub(crate) fn pair_block(
 ) -> Result<PairBlock> {
     use crate::pbc::gradient::resonance_beta;
 
+    let (a, b, dvec_in) = (pair.a, pair.b, pair.dvec);
     let ea = params.element(molecule.atoms[a].z)?;
     let eb = params.element(molecule.atoms[b].z)?;
     let heavy_first = ea.n_orb >= eb.n_orb;
@@ -415,8 +424,8 @@ pub(crate) fn pair_block(
         }
     }
 
-    let inside_short_range = r <= periodic.short_range_cutoff;
-    if inside_short_range {
+    let resonance_left = periodic.resonance_at_g(r_dual);
+    if resonance_left.val() > 0.0 {
         let overlap = crate::overlap::diatom_overlap_dual2(first, Vec3::zero(), second, dvec)?;
         #[allow(clippy::needless_range_loop)]
         for mu in 0..na.min(4) {
@@ -424,7 +433,7 @@ pub(crate) fn pair_block(
             for la in 0..nb.min(4) {
                 let bj = resonance_beta(second, basis.aos[off_second + la].orb);
                 let coefficient = off_diagonal_total(mu, la) * (bi + bj);
-                energy = energy + overlap[mu][la] * coefficient;
+                energy = energy + overlap[mu][la] * resonance_left * coefficient;
             }
         }
     }
@@ -438,10 +447,11 @@ pub(crate) fn pair_block(
                     let weight = density[(off_first + mu, off_first + nu)]
                         * density[(off_second + la, off_second + si)];
                     energy = energy + (te.w[index] - point.w[index]) * switch * weight;
-                    if inside_short_range {
+                    if pair.share > 0.0 {
                         let mut weight = 0.0;
                         for (channel, (spin, scale)) in exchange.iter().enumerate() {
-                            weight -= scale
+                            weight -= pair.share
+                                * scale
                                 * off_diagonal_exchange(channel, spin, mu, la)
                                 * off_diagonal_exchange(channel, spin, nu, si);
                         }

@@ -46,14 +46,11 @@ pub const AMIDE_K_KCAL: f64 = 7.185_300;
 /// `AMIDE_K_KCAL` in eV, which is what the rest of the crate works in.
 const AMIDE_K_EV: f64 = AMIDE_K_KCAL / crate::constants::EV_TO_KCAL;
 
-// Bond-perception cutoffs, **in Bohr** because that is what the correction module's
-// coordinates are in. Written as Angstrom and converted, because the chemistry is what the
-// numbers mean: generous enough to survive a distorted geometry, tight enough that a
-// carbonyl is not confused with an ether (C=O 1.22 vs C-O 1.43) and an amide N-H is not
-// confused with a hydrogen bond.
-const C_O_DOUBLE_MAX: f64 = 1.35 / crate::constants::BOHR_TO_ANGSTROM;
-const C_N_MAX: f64 = 1.65 / crate::constants::BOHR_TO_ANGSTROM;
-const N_H_MAX: f64 = 1.30 / crate::constants::BOHR_TO_ANGSTROM;
+// MOPAC's limits for what is bonded (`setup_nhco`), in Bohr as the coordinates here are.
+const C_O_DOUBLE_MAX: f64 = 1.3 / crate::constants::BOHR_TO_ANGSTROM;
+const C_N_MAX: f64 = 1.6 / crate::constants::BOHR_TO_ANGSTROM;
+const N_H_MAX: f64 = 1.3 / crate::constants::BOHR_TO_ANGSTROM;
+const N_X_MAX: f64 = 1.7 / crate::constants::BOHR_TO_ANGSTROM;
 
 const H: u8 = 1;
 const C: u8 = 6;
@@ -96,36 +93,34 @@ fn sin2_torsion<S: Scalar>(p0: &[S; 3], p1: &[S; 3], p2: &[S; 3], p3: &[S; 3]) -
     numerator / denominator
 }
 
-/// Every `(O, C, N, H)` quadruple that MOPAC would treat as an amide linkage.
+/// The dihedral angles `O=C–N–X` that carry the term, two for each amide bond.
 ///
-/// The rule is the chemical one: a nitrogen carrying at least one hydrogen, bonded to a
-/// carbon that carries a short (double) bond to oxygen. Each N–H on such a nitrogen
-/// contributes its own term, which is what the measurement says MOPAC does — moving one
-/// hydrogen of formamide's `NH2` out of plane and leaving the other gives exactly half the
-/// correction of moving both.
+/// This is MOPAC's rule, kept as it is: the nitrogen has a hydrogen and one more neighbour X of any
+/// element, and the angles to both count. In a primary amide X is the other hydrogen, in a peptide
+/// the α carbon. Each carbon counts once and each nitrogen counts once, whichever comes first in the
+/// order of the atoms, so that only one of the two C–N bonds of urea has the term.
 pub fn amide_torsions(numbers: &[u8], pos: &[[f64; 3]]) -> Vec<(usize, usize, usize, usize)> {
-    let bonded = |i: usize, j: usize, max: f64| distance2(&pos[i], &pos[j]) < max * max;
+    let n = numbers.len();
+    let near = |i: usize, j: usize, max: f64| i != j && distance2(&pos[i], &pos[j]) <= max * max;
+    let mut taken = vec![false; n];
     let mut out = Vec::new();
-    for (n_i, &z_n) in numbers.iter().enumerate() {
-        if z_n != N {
-            continue;
-        }
-        for (c_i, &z_c) in numbers.iter().enumerate() {
-            if z_c != C || !bonded(n_i, c_i, C_N_MAX) {
-                continue;
-            }
-            // The carbonyl oxygen. If a carbon carries two of them (a carbamate, say) each
-            // defines a torsion, and MOPAC counts each — so this does not break early.
-            for (o_i, &z_o) in numbers.iter().enumerate() {
-                if z_o != O || !bonded(c_i, o_i, C_O_DOUBLE_MAX) {
-                    continue;
-                }
-                for (h_i, &z_h) in numbers.iter().enumerate() {
-                    if z_h == H && bonded(n_i, h_i, N_H_MAX) {
-                        out.push((o_i, c_i, n_i, h_i));
+    for c in (0..n).filter(|&c| numbers[c] == C) {
+        let mut found = None;
+        'carbon: for o in (0..n).filter(|&o| numbers[o] == O && near(o, c, C_O_DOUBLE_MAX)) {
+            for k in (0..n).filter(|&k| numbers[k] == N && near(k, c, C_N_MAX) && !taken[k]) {
+                for h in (0..n).filter(|&h| numbers[h] == H && near(h, k, N_H_MAX)) {
+                    let other = |&x: &usize| x != h && x != c && near(x, k, N_X_MAX);
+                    if let Some(x) = (0..n).find(other) {
+                        found = Some((o, k, x, h));
+                        break 'carbon;
                     }
                 }
             }
+        }
+        if let Some((o, k, x, h)) = found {
+            taken[k] = true;
+            out.push((o, c, k, x));
+            out.push((o, c, k, h));
         }
     }
     out
@@ -156,13 +151,15 @@ mod tests {
     #[test]
     fn the_correction_vanishes_for_a_planar_amide_and_peaks_at_ninety_degrees() {
         // O=C-N-H laid out in one plane, then the hydrogen lifted out of it.
-        let numbers = [O, C, N, H];
+        let numbers = [O, C, N, H, H];
         let planar = [
             [0.0, 1.22, 0.0],
             [0.0, 0.0, 0.0],
             [1.36, 0.0, 0.0],
             [1.86, 0.87, 0.0],
-        ];
+            [1.86, -0.87, 0.0],
+        ]
+        .map(in_bohr);
         let flat = amide_correction_g(&numbers, &planar);
         assert!(
             flat.abs() < 1e-12,
@@ -174,7 +171,9 @@ mod tests {
             [0.0, 0.0, 0.0],
             [1.36, 0.0, 0.0],
             [1.86, 0.0, 0.87],
-        ];
+            [1.86, -0.87, 0.0],
+        ]
+        .map(in_bohr);
         let twisted = amide_correction_g(&numbers, &perpendicular);
         let expected = AMIDE_K_KCAL / crate::constants::EV_TO_KCAL;
         assert!(
@@ -202,6 +201,10 @@ mod tests {
         assert_eq!(amide_torsions(&ester, &ester_pos).len(), 0);
     }
 
+    fn in_bohr(r: [f64; 3]) -> [f64; 3] {
+        r.map(|x| x / crate::constants::BOHR_TO_ANGSTROM)
+    }
+
     /// Both hydrogens of an `NH2` amide contribute, independently.
     #[test]
     fn each_amide_hydrogen_contributes_its_own_term() {
@@ -212,7 +215,8 @@ mod tests {
             [1.36, 0.0, 0.0],
             [1.86, 0.0, 0.87],
             [1.86, 0.0, -0.87],
-        ];
+        ]
+        .map(in_bohr);
         assert_eq!(amide_torsions(&numbers, &pos).len(), 2);
         let e = amide_correction_g(&numbers, &pos);
         let one = AMIDE_K_KCAL / crate::constants::EV_TO_KCAL;

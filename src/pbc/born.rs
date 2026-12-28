@@ -88,7 +88,7 @@ pub fn born_charges(
     periodic: &PeriodicOptions,
 ) -> Result<Vec<[[f64; 3]; 3]>> {
     let response = crate::pbc::dfpt::phonon_response(molecule, params, options, periodic)?;
-    let basis = &response.basis;
+    let basis = crate::basis::Basis::build(molecule, params)?;
     let nat = molecule.atoms.len();
 
     // The ground state's net atomic charges, `Q_a = Z_a^core − Σ_{μ∈a} P_μμ`.
@@ -102,48 +102,13 @@ pub fn born_charges(
         charges.push(params.element(atom.z)?.core_charge - population);
     }
 
-    // Diagnostic switch, read once rather than per orbital per degree of freedom: `env::var`
-    // allocates and takes a lock, and this sits three loops deep.
-    //
-    // Dropping the `dd` term makes this route compute what the Berry phase computes, since the
-    // phase places every orbital at its atom's centre and so carries no intra-atomic moment. That
-    // is how `tests/pbc_berry.rs` established that the two formalisms differ by this term and by
-    // nothing else: with it removed they agree to `1.9e-4 e`, and with it present they differ by
-    // `0.063` along the bond and `0.147` across it. Kept because that is the only way to check the
-    // claim again after a change, and because the alternative was to argue it.
-    let with_dd = std::env::var("PM3_BORN_NO_DD").is_err();
-
     let mut out = vec![[[0.0_f64; 3]; 3]; nat];
     for a in 0..nat {
         for beta in 0..3 {
-            let delta = &response.delta[3 * a + beta];
             for alpha in 0..3 {
-                // 1) The atom's own charge, moving with it.
-                let mut total = if alpha == beta { charges[a] } else { 0.0 };
-
-                for (b, atom) in molecule.atoms.iter().enumerate() {
-                    let offset = basis.atom_offset[b];
-                    let norb = basis.atom_norb[b];
-                    if norb == 0 {
-                        continue;
-                    }
-                    // 2) Charge transfer. `∂Q_b = −∂p_b`: a population going up is a charge
-                    // going down, and the minus sign is the whole content of the term.
-                    let population: f64 = (0..norb)
-                        .map(|mu| delta[(offset + mu, offset + mu)].re)
-                        .sum();
-                    total += -population * atom.position.to_array()[alpha];
-
-                    // 3) The on-site `sp` hybridization moment moving. The dipole operator puts
-                    // `dd` on both `(s, p_α)` and `(p_α, s)`, and the cell dipole carries it as
-                    // `−Tr[P M]`, so the response contributes `−2·dd·ΔP_{s,p_α}`.
-                    let element = params.element(atom.z)?;
-                    if element.has_p() && with_dd {
-                        let p = offset + alpha + 1;
-                        total += -2.0 * element.dd * delta[(offset, p)].re;
-                    }
-                }
-                out[a][alpha][beta] = total;
+                // The atom's own charge, moving with it, and the electrons that move because of it.
+                let own = if alpha == beta { charges[a] } else { 0.0 };
+                out[a][alpha][beta] = own + response.dipole[3 * a + beta][alpha];
             }
         }
     }

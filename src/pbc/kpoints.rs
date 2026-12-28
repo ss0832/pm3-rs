@@ -96,6 +96,26 @@ pub fn frac_phase(frac: [f64; 3], t: [i32; 3]) -> faer::c64 {
     faer::c64::new(angle.cos(), angle.sin())
 }
 
+/// The finest mesh along each lattice vector that `points`, or their time-reversed images, have
+/// apart from a common shift: the number of cells after which the density they sample repeats.
+pub(crate) fn divisions_of(points: &[KPoint]) -> [usize; 3] {
+    const FINEST: usize = 512;
+    let Some(first) = points.first() else {
+        return [1; 3];
+    };
+    [0, 1, 2].map(|i| {
+        let whole = |x: f64| (x - x.round()).abs() < 1.0e-6;
+        let steps = points.iter().flat_map(|k| {
+            let (k, k0) = (k.frac[i], first.frac[i]);
+            [k - k0, k + k0]
+        });
+        let steps: Vec<f64> = steps.collect();
+        (1..=FINEST)
+            .find(|&n| steps.iter().all(|&s| whole(s * n as f64)))
+            .unwrap_or(FINEST)
+    })
+}
+
 /// `k + q`, folded back into `[-0.5, 0.5)`, keeping `k`'s weight.
 ///
 /// Folding costs nothing here, and that is worth saying because it is not true of every method.
@@ -287,7 +307,7 @@ pub fn monkhorst_pack(cell: &Cell, divisions: [usize; 3], shift: [f64; 3]) -> Re
 }
 
 /// Fold a fractional coordinate into `[-0.5, 0.5)`.
-fn fold(value: f64) -> f64 {
+pub(crate) fn fold(value: f64) -> f64 {
     let mut folded = value - value.round();
     // `round` ties away from zero, so exactly +0.5 lands on −0.5; make that canonical.
     if folded >= 0.5 - TOLERANCE {

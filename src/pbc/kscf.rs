@@ -141,28 +141,16 @@ pub struct KpointResult {
     /// The largest swing any atom's electron population made **during** the iteration, in
     /// electrons.
     ///
-    /// Zero for a well-behaved SCF, which walks downhill. A large value means the density passed
-    /// through qualitatively different arrangements on its way — charge sloshing — and a
-    /// converged result that got there by sloshing is one that may have settled on a spurious
-    /// self-consistent branch rather than the intended one. Rocksalt NaCl on a `2×2×2` mesh
-    /// swings **1.1 electrons** and converges to a state with `−4.94` electrons on the *sodium*,
-    /// against `+0.17` on every odd mesh: converged, self-consistent, and chemical nonsense.
-    ///
-    /// Reported rather than judged, because the crate has no way to know what is physical for a
-    /// given system, and a threshold here would be a chemistry opinion in a numerics library.
-    /// What it can say is that the iteration did not go straight there.
+    /// A large value means that the density passed through very different arrangements on its way,
+    /// and a converged result that got there by sloshing may be another solution than the intended
+    /// one. A second mesh shows it.
     pub charge_swing: f64,
     /// Non-`None` if the SCF failed at the requested settings and a retry rescued it, naming what
     /// the retry changed.
     ///
     /// **Read this before trusting a result that carries it.** A convergence aid can land on a
-    /// *different* self-consistent solution rather than on the one that was asked for, and the
-    /// difference is not always small: rocksalt NaCl on a `2×2×2` mesh converges by itself to
-    /// `−341.79 eV` and, with a 5 eV level shift, to `−379.22`. The retry uses a level shift
-    /// precisely because it leaves the converged density alone where it works — diamond and
-    /// silicon come out at the same energy that damping reaches — but "where it works" is a
-    /// statement about the run, not a guarantee. Confirm a rescued answer against a different
-    /// mesh before building on it.
+    /// *different* self-consistent solution rather than on the one that was asked for. Confirm a
+    /// rescued answer against a different mesh before building on it.
     pub rescued_by: Option<String>,
     pub entropy_ts_ev: f64,
     /// The **Mermin electronic free energy** per cell (eV): `total_ev − entropy_ts_ev`.
@@ -219,6 +207,13 @@ impl KpointResult {
     ///
     /// The orientation is the one asked for: an image list holds each pair once, so a request for
     /// `(b, a, −T)` is served by transposing the stored `(a, b, T)`.
+    pub(crate) fn image_densities(&self) -> (&[Vec<f64>], &[Vec<f64>]) {
+        (
+            &self.converged_density.0.images,
+            &self.converged_density.1.images,
+        )
+    }
+
     pub(crate) fn density_image(
         &self,
         images: &[crate::pbc::gamma::ImageBlock],
@@ -403,6 +398,7 @@ pub fn band_structure(
     scf: &KpointResult,
     path: &[KPoint],
 ) -> Result<BandStructure> {
+    let molecule = &molecule.folded()?;
     let cell = molecule.cell.ok_or_else(|| {
         Pm3Error::InvalidInput("a band structure needs a cell on the molecule".to_string())
     })?;
@@ -411,7 +407,7 @@ pub fn band_structure(
             "a band structure needs at least one k-point".to_string(),
         ));
     }
-    let setup = build_setup(molecule, params, periodic)?;
+    let setup = build_setup(molecule, params, &periodic.sampled_at(&scf.kpoints))?;
     let potential = converged_potential(molecule, params, &setup, scf)?;
     let (p_alpha, p_beta) = (potential.p_alpha, potential.p_beta);
     let (f_alpha, f_beta) = (&potential.f_onsite_alpha, potential.beta_fock());
@@ -479,6 +475,12 @@ const RESCUE_ITERATIONS: usize = 2000;
 /// drift apart.
 pub(crate) const INTEGRAL_OCCUPATION_ENTROPY_EV: f64 = 1.0e-6;
 
+/// Converge the SCF of a periodic system sampled at k-points.
+///
+/// The iteration keeps the state that its start is nearest to, and from separate atoms that is an
+/// excited one for many a molecule: furan in a large cell came out 11.8 eV above its ground state. So
+/// it is also started from the ground state at Γ, which is searched for ([`crate::scf_engine`]), and
+/// the one with the lower free energy counts.
 pub fn run_kpoints(
     molecule: &Molecule,
     params: &Pm3Parameters,
@@ -486,7 +488,294 @@ pub fn run_kpoints(
     periodic: &PeriodicOptions,
     kopt: &KpointOptions,
 ) -> Result<KpointResult> {
-    let first = run_kpoints_with_terms(molecule, params, options, periodic, kopt, None);
+    // In a cell as narrow as this atoms are bonded to their own images, and one k-point has no idea
+    // of that.
+    const NARROW: f64 = 8.0;
+    let narrow = |cell: crate::cell::Cell| {
+        let widths = cell.periodic_widths();
+        widths.into_iter().any(|(_, width)| width < NARROW)
+    };
+    if options.stability == crate::scf::ScfStability::Off {
+        return from_atoms(molecule, params, options, periodic, kopt, true);
+    }
+    if molecule.cell.is_some_and(narrow) {
+        return from_charged_atoms(molecule, params, options, periodic, kopt);
+    }
+    let start = from_gamma(molecule, params, options, periodic);
+    let near = match start {
+        Err(Pm3Error::Interrupted) => return Err(Pm3Error::Interrupted),
+        Err(_) => None,
+        Ok(start) => run_kpoints_with_terms(
+            molecule,
+            params,
+            options,
+            periodic,
+            kopt,
+            None,
+            Some(&start),
+        )
+        .ok(),
+    };
+    let atoms = from_atoms(molecule, params, options, periodic, kopt, near.is_none());
+    match (near, atoms) {
+        (Some(near), Ok(atoms)) if atoms.free_energy_ev < near.free_energy_ev - 1.0e-6 => Ok(atoms),
+        (_, Err(Pm3Error::Interrupted)) => Err(Pm3Error::Interrupted),
+        (Some(near), _) => Ok(near),
+        (None, atoms) => atoms,
+    }
+}
+
+/// The lowest state that separate atoms lead to, and atoms with charges on them.
+///
+/// The crystals of one or two elements have cells this narrow, and in PM3 those of silicon, SiC, or
+/// AlP have states that differ by which atoms hold the electrons, up to 5 eV apart per cell.
+fn from_charged_atoms(
+    molecule: &Molecule,
+    params: &Pm3Parameters,
+    options: &Pm3Options,
+    periodic: &PeriodicOptions,
+    kopt: &KpointOptions,
+) -> Result<KpointResult> {
+    use rayon::prelude::*;
+    let first = from_atoms(molecule, params, options, periodic, kopt, true);
+    if matches!(first, Err(Pm3Error::Interrupted)) {
+        return first;
+    }
+    // The bonds of a small cell may alternate, or be stronger than separate atoms lead to, and in a
+    // few cells of them Γ knows of that.
+    let from_gamma = match from_gamma(molecule, params, options, periodic) {
+        Err(Pm3Error::Interrupted) => return Err(Pm3Error::Interrupted),
+        start => start.ok(),
+    };
+    let starts: Vec<Start> = (0..CHARGED_STARTS)
+        .map(Start::Charged)
+        .chain((0..BONDED_STARTS).map(Start::Bonded))
+        .chain(from_gamma)
+        .collect();
+    let others: Vec<Result<KpointResult>> = starts
+        .into_par_iter()
+        .map(|start| {
+            run_kpoints_with_terms(
+                molecule,
+                params,
+                options,
+                periodic,
+                kopt,
+                None,
+                Some(&start),
+            )
+        })
+        .collect();
+    let mut lowest = first;
+    for other in others {
+        let r = match other {
+            Err(Pm3Error::Interrupted) => return other,
+            Err(_) => continue,
+            Ok(r) => r,
+        };
+        // See `Found::insert` in `scf_engine`.
+        let overfull = r.charges.iter().any(|q| *q < -2.2);
+        let lower = match &lowest {
+            Ok(known) => !overfull && r.free_energy_ev < known.free_energy_ev - 1.0e-6,
+            Err(_) => !overfull,
+        };
+        if lower {
+            lowest = Ok(r);
+        }
+    }
+    lowest
+}
+
+/// How many starts [`from_charged_atoms`] makes beside the first.
+const CHARGED_STARTS: usize = 8;
+/// And how many with bonds between the atoms.
+const BONDED_STARTS: u64 = 12;
+
+/// The direct-space density of the ground state at Γ, each element at the nearest image.
+fn from_gamma(
+    molecule: &Molecule,
+    params: &Pm3Parameters,
+    options: &Pm3Options,
+    periodic: &PeriodicOptions,
+) -> Result<Start> {
+    let molecule = &molecule.folded()?;
+    let gamma = PeriodicOptions {
+        sampled: [1; 3],
+        ..*periodic
+    };
+    let scf = crate::pbc::gamma::run_gamma(molecule, params, options, &gamma)?;
+    let pairs = gamma.pairs(molecule);
+    let shares = pairs
+        .all()
+        .iter()
+        .map(|p| ((p.a, p.b, p.t), p.share.sqrt()));
+    Ok(Start::Gamma {
+        shares: shares.collect(),
+        scf: Box::new(scf),
+    })
+}
+
+/// What the iteration can start from instead of separate atoms.
+pub(crate) enum Start {
+    /// See [`from_gamma`].
+    Gamma {
+        scf: Box<crate::pbc::gamma::PeriodicResult>,
+        shares: std::collections::HashMap<(usize, usize, [i32; 3]), f64>,
+    },
+    /// Separate atoms with electrons moved from some to others, in one of several ways.
+    Charged(usize),
+    /// Separate atoms with a random density between them.
+    Bonded(u64),
+    /// The density of an earlier run of the same geometry.
+    Kept(Box<(DensitySet, DensitySet)>),
+}
+
+impl Start {
+    fn densities(
+        &self,
+        molecule: &Molecule,
+        setup: &Setup,
+        atoms: &(DensitySet, DensitySet),
+    ) -> (DensitySet, DensitySet) {
+        let (scf, shares) = match self {
+            Self::Charged(which) => return charged(molecule, setup, atoms, *which),
+            Self::Bonded(seed) => return bonded(setup, atoms, *seed),
+            Self::Kept(p) => return p.as_ref().clone(),
+            Self::Gamma { scf, shares } => (scf, shares),
+        };
+        let part = |sign: f64| {
+            let mut p = scf.density.clone();
+            let spin = scf.spin_density.as_ref();
+            for (i, x) in p.as_mut_slice().iter_mut().enumerate() {
+                *x = 0.5 * (*x + sign * spin.map_or(0.0, |s| s.as_slice()[i]));
+            }
+            let mut set = DensitySet::zeros(p.rows, &setup.images);
+            let share =
+                |a: usize, b: usize, t: [i32; 3]| shares.get(&(a, b, t)).copied().unwrap_or(0.0);
+            for (block, slot) in setup.images.iter().zip(&mut set.images) {
+                let w = share(block.a, block.b, block.t);
+                let (oa, ob) = (
+                    setup.basis.atom_offset[block.a],
+                    setup.basis.atom_offset[block.b],
+                );
+                for (k, x) in slot.iter_mut().enumerate() {
+                    *x = w * p[(oa + k / block.norb_b, ob + k % block.norb_b)];
+                }
+            }
+            for (mu, a) in setup.basis.aos.iter().enumerate() {
+                for (nu, b) in setup.basis.aos.iter().enumerate() {
+                    let same = a.atom == b.atom;
+                    let w = if same {
+                        1.0
+                    } else {
+                        share(a.atom, b.atom, [0; 3])
+                    };
+                    set.onsite[(mu, nu)] = w * p[(mu, nu)];
+                }
+            }
+            set
+        };
+        (part(1.0), part(-1.0))
+    }
+}
+
+/// `atoms`, a superposition of them, with electrons moved between two halves: the elements where
+/// there are several, and otherwise every other atom.
+fn charged(
+    molecule: &Molecule,
+    setup: &Setup,
+    atoms: &(DensitySet, DensitySet),
+    which: usize,
+) -> (DensitySet, DensitySet) {
+    let nat = molecule.atoms.len();
+    let z = |i: usize| molecule.atoms[i].z;
+    let elements = (1..nat).any(|i| z(i) != z(0));
+    let first = |i: usize| if elements { z(i) == z(0) } else { i % 2 == 0 };
+    let n = (0..nat).filter(|&i| first(i)).count();
+    let moved = [1.0, -1.0, 2.0, -2.0][which % 4];
+    // The second time round in addition with one p orbital fuller than the others.
+    let uneven = if which < 4 { 0.0 } else { 0.4 };
+    let change = |set: &DensitySet| {
+        let mut out = set.clone();
+        for i in 0..nat {
+            let (at, m) = (setup.basis.atom_offset[i], setup.basis.atom_norb[i]);
+            let held: f64 = (0..m).map(|k| set.onsite[(at + k, at + k)]).sum();
+            let part = n.min(nat - n) as f64 / if first(i) { n } else { (nat - n).max(1) } as f64;
+            // Half of it in each spin.
+            let more = 0.5 * moved * part * if first(i) { 1.0 } else { -1.0 };
+            let factor = (held + more).clamp(0.0, m as f64) / held.max(1.0e-10);
+            for k in 0..m {
+                for l in 0..m {
+                    out.onsite[(at + k, at + l)] *= factor;
+                }
+            }
+            if m >= 4 {
+                out.onsite[(at + 1 + which % 3, at + 1 + which % 3)] += uneven;
+            }
+        }
+        out
+    };
+    (change(&atoms.0), change(&atoms.1))
+}
+
+/// `atoms`, a superposition of them, with a fixed pseudo-random density between each atom and its
+/// neighbours, the same in every cell. An image and its mirror image get the transpose of each other.
+fn bonded(setup: &Setup, atoms: &(DensitySet, DensitySet), seed: u64) -> (DensitySet, DensitySet) {
+    let mut out = atoms.clone();
+    let amplitude = if seed % 2 == 0 { 1.0 } else { 0.4 };
+    let distance = |a: usize, b: usize, t: [i32; 3]| {
+        let shift = (0..3).filter(|&i| t[i] != 0);
+        let apart = setup.positions[b] - setup.positions[a];
+        shift
+            .fold(apart, |d, i| d + setup.cell.vector(i) * f64::from(t[i]))
+            .norm()
+    };
+    for (slot, block) in setup.images.iter().enumerate() {
+        // Bonds are not longer than this (Bohr), and the density falls off beyond.
+        if distance(block.a, block.b, block.t) > 6.0 {
+            continue;
+        }
+        let first = (block.a, block.b, block.t) <= (block.b, block.a, block.t.map(|x| -x));
+        for mu in 0..block.norb_a {
+            for la in 0..block.norb_b {
+                let (a, b, t, i, j) = if first {
+                    (block.a, block.b, block.t, mu, la)
+                } else {
+                    (block.b, block.a, block.t.map(|x| -x), la, mu)
+                };
+                let mut bits = seed.wrapping_add(1);
+                for x in [a as i64, b as i64, t[0].into(), t[1].into(), t[2].into()]
+                    .into_iter()
+                    .chain([i as i64, j as i64])
+                {
+                    bits = (bits ^ (x as u64).wrapping_add(0x9E37_79B9_7F4A_7C15))
+                        .wrapping_mul(0xD134_2543_DE82_EF95);
+                    bits ^= bits >> 29;
+                }
+                let noise = amplitude * ((bits >> 11) as f64 / (1u64 << 53) as f64 - 0.5);
+                let at = mu * block.norb_b + la;
+                out.0.images[slot][at] += noise;
+                out.1.images[slot][at] += noise;
+            }
+        }
+    }
+    out
+}
+
+/// The SCF from a superposition of atoms, with another try or two if it does not converge and
+/// `rescue` is set.
+fn from_atoms(
+    molecule: &Molecule,
+    params: &Pm3Parameters,
+    options: &Pm3Options,
+    periodic: &PeriodicOptions,
+    kopt: &KpointOptions,
+    rescue: bool,
+) -> Result<KpointResult> {
+    let first = run_kpoints_with_terms(molecule, params, options, periodic, kopt, None, None);
+    if !rescue {
+        return first;
+    }
     let (iterations, error, diagnosis) = match first {
         Ok(result) => return Ok(result),
         Err(Pm3Error::ScfNotConverged {
@@ -540,7 +829,8 @@ pub fn run_kpoints(
         max_scf: budget,
         ..options.clone()
     };
-    if let Ok(mut rescued) = run_kpoints_with_terms(molecule, params, &damped, periodic, kopt, None)
+    if let Ok(mut rescued) =
+        run_kpoints_with_terms(molecule, params, &damped, periodic, kopt, None, None)
     {
         rescued.rescued_by = Some(format!(
             "the SCF ran out at the requested settings (residual {error:.3e} after {iterations} \
@@ -548,8 +838,7 @@ pub fn run_kpoints(
              iterations. Damping changes the path and not the fixed point, and the convergence \
              test measures the undamped step, so this solves the equations that were asked for. \
              It does not guarantee the same *basin*: a cell with more than one self-consistent \
-             solution can be steered between them by the mixer, and NaCl on an even mesh has \
-             three that differ by tens of eV. Compare against a different mesh before trusting a \
+             solution can be steered between them by the mixer. Compare against a different mesh before trusting a \
              rescued energy"
         ));
         return Ok(rescued);
@@ -583,7 +872,7 @@ pub fn run_kpoints(
         ..options.clone()
     };
     if let Ok(mut rescued) =
-        run_kpoints_with_terms(molecule, params, &longer, periodic, &smeared, None)
+        run_kpoints_with_terms(molecule, params, &longer, periodic, &smeared, None, None)
     {
         if rescued.entropy_ts_ev.abs() <= INTEGRAL_OCCUPATION_ENTROPY_EV {
             rescued.rescued_by = Some(format!(
@@ -632,7 +921,9 @@ pub(crate) fn run_kpoints_with_terms(
     periodic: &PeriodicOptions,
     kopt: &KpointOptions,
     k_terms: Option<&[CMatrix]>,
+    start: Option<&Start>,
 ) -> Result<KpointResult> {
+    let molecule = &molecule.folded()?;
     crate::pbc::refuse_field(molecule, options)?;
     let cell = molecule.cell.ok_or_else(|| {
         Pm3Error::InvalidInput("a periodic calculation needs a cell on the molecule".to_string())
@@ -642,7 +933,14 @@ pub(crate) fn run_kpoints_with_terms(
             "the cell has no periodic direction; use the molecular path".to_string(),
         ));
     }
+    if !(kopt.smearing_ev.is_finite() && kopt.smearing_ev >= 0.0) {
+        return Err(Pm3Error::InvalidInput(format!(
+            "the smearing must be a number that is not negative, not {} eV",
+            kopt.smearing_ev
+        )));
+    }
     let kpoints = kopt.spec.generate(&cell)?;
+    let periodic = &periodic.sampled_at(&kpoints);
     if let Some(terms) = k_terms {
         if terms.len() != kpoints.len() {
             return Err(Pm3Error::InvalidInput(format!(
@@ -682,6 +980,7 @@ pub(crate) fn run_kpoints_with_terms(
         },
         unrestricted,
         k_terms,
+        start,
     )?;
 
     // Classical corrections are post-SCF and lattice-summed once per geometry. They do not depend
@@ -827,7 +1126,9 @@ pub fn kpoint_gradient(
     periodic: &PeriodicOptions,
     kopt: &KpointOptions,
 ) -> Result<KpointGradient> {
+    let molecule = &molecule.folded()?;
     let scf = run_kpoints(molecule, params, options, periodic, kopt)?;
+    let periodic = &periodic.sampled_at(&scf.kpoints);
     let setup = build_setup(molecule, params, periodic)?;
     let (p_alpha, p_beta) = &scf.converged_density;
 
@@ -941,6 +1242,7 @@ fn scf_loop(
     // One extra Hermitian matrix per k-point, held fixed across this loop. See
     // `run_kpoints_with_terms`.
     k_terms: Option<&[CMatrix]>,
+    start: Option<&Start>,
 ) -> Result<KScfState> {
     let cell = molecule.cell.expect("checked by the caller");
     let nao = setup.basis.nao;
@@ -971,12 +1273,17 @@ fn scf_loop(
         0.5
     });
 
+    if let Some(start) = start {
+        (p_alpha, p_beta) = start.densities(molecule, setup, &(p_alpha, p_beta));
+    }
+
     let damping = if options.damping > 0.0 {
         options.damping.clamp(0.0, 0.95)
     } else {
         0.3
     };
 
+    let stop = crate::interrupt::Token::current();
     let mut last_energy = f64::INFINITY;
     // The most recent RMS density change, so a failure reports how far off it was.
     let mut last_change = f64::INFINITY;
@@ -1013,6 +1320,7 @@ fn scf_loop(
     let mut previous_beta: Vec<CMatrix> = Vec::new();
 
     for iteration in 1..=options.max_scf {
+        stop.check()?;
         iterations = iteration;
         let p_total_onsite = add(&p_alpha.onsite, &p_beta.onsite);
 
@@ -1199,14 +1507,8 @@ fn scf_loop(
         //
         // * **Handing damping over to the accelerator**, as the Γ path does — see above.
         //
-        // The Kerker result is the informative one, because it says what NaCl's `2×2×2` failure
-        // actually is. Three different mixers reach three different *converged* solutions on the
-        // same cell and mesh — `−341.79`, `−366.34` and `−379.22 eV`, with `−2.10`, `−4.35` and
-        // `−4.94` electrons of charge on the sodium — while every mesh from `3³` to `7³` agrees on
-        // `−327.45` and `+0.17`. That is not an ill-conditioned iteration that a preconditioner
-        // straightens out. The fixed-point map has several attractors at that sampling and the
-        // mixer picks among them; the cure is not to use that mesh, and `charge_swing` is here so
-        // that using it is visible.
+        // Which of several solutions an iteration ends in is not a matter of mixing. That is what the
+        // starts in `run_kpoints` are for.
         //
         // `PM3_KSCF_WHERE=1` says where the residual that will not go away actually lives, and on
         // diamond the answer is specific: elements `(2, 7)` and `(3, 6)` of the on-site block,
@@ -1460,21 +1762,32 @@ pub(crate) fn bloch_fock(
             setup.basis.atom_offset[block.a],
             setup.basis.atom_offset[block.b],
         );
-        let (na, nb) = (block.norb_a, block.norb_b);
-        for mu in 0..na {
-            for la in 0..nb {
-                // Exchange with the density at *this* image, which is exactly what the Γ point
-                // cannot supply.
-                let mut exchange = 0.0;
-                for nu in 0..na {
-                    for si in 0..nb {
-                        exchange += p_block[nu * nb + si]
-                            * block.exchange[pack(mu, nu) * block.npack_b + pack(la, si)];
-                    }
-                }
-                let value = block.resonance[mu * nb + la] - exchange;
+        let f = image_fock(block, p_block);
+        for mu in 0..block.norb_a {
+            for la in 0..block.norb_b {
+                let value = f[mu * block.norb_b + la];
                 out[(oa + mu, ob + la)] += phase * c64::new(value, 0.0);
             }
+        }
+    }
+    out
+}
+
+/// `F(0, T)` between two atoms: the resonance, and the exchange with the density at *this* image,
+/// which is what the Γ point cannot supply.
+pub(crate) fn image_fock(block: &crate::pbc::gamma::ImageBlock, p_block: &[f64]) -> Vec<f64> {
+    let (na, nb) = (block.norb_a, block.norb_b);
+    let mut out = block.resonance.clone();
+    for mu in 0..na {
+        for la in 0..nb {
+            let mut exchange = 0.0;
+            for nu in 0..na {
+                for si in 0..nb {
+                    exchange += p_block[nu * nb + si]
+                        * block.exchange[pack(mu, nu) * block.npack_b + pack(la, si)];
+                }
+            }
+            out[mu * nb + la] -= exchange;
         }
     }
     out
@@ -2119,15 +2432,14 @@ mod tests {
             .iter()
             .map(|n| kpoint(&molecule, &KpointOptions::mesh([*n, *n, *n])).total_ev)
             .collect();
-        // Γ is far off; the mesh converges rapidly after that.
         let gamma_error = (energies[0] - energies[3]).abs();
         let converged = (energies[2] - energies[3]).abs();
         assert!(
-            gamma_error > 1.0,
-            "the Γ point should be badly wrong here, not {gamma_error:.3e}"
+            gamma_error < 1.0e-2 && converged < gamma_error,
+            "Γ is off by {gamma_error:.3e}, 3³ by {converged:.3e}"
         );
         assert!(
-            converged < 1.0e-3,
+            converged < 1.0e-5,
             "3³ and 4³ should agree, not by {converged:.3e}"
         );
     }

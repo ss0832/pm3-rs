@@ -24,6 +24,8 @@ standard ASE properties and are computed lazily, on demand, via
 
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 
 try:
@@ -108,26 +110,93 @@ class PM3(Calculator):
         field=None,
         **kwargs,
     ):
-        super().__init__(**kwargs)
-        self.charge = int(charge)
-        self.multiplicity = int(multiplicity)
-        self.reference = str(reference)
-        self.method = str(method)
-        self.kpts = None if kpts is None else [int(k) for k in np.asarray(kpts).reshape(-1)]
-        self.smearing_ev = float(smearing_ev)
+        unknown = set(kwargs) - self._ase_arguments
+        if unknown:
+            raise TypeError(
+                f"PM3 has no parameter {', '.join(sorted(unknown))}; it takes "
+                f"{', '.join(self._parameters)}"
+            )
+        # Before `Calculator.__init__`, which calls `set`.
+        self._assign("charge", charge)
+        self._assign("multiplicity", multiplicity)
+        self._assign("reference", reference)
+        self._assign("method", method)
+        self._assign("kpts", kpts)
+        self._assign("smearing_ev", smearing_ev)
         # How the two spin channels share a Fermi level: "fixed" holds the multiplicity's moment,
         # "free" lets it come out where the electronic structure puts it. See
         # `pm3_rs.native.periodic_single_point`.
-        self.magnetization = str(magnetization)
+        self._assign("magnetization", magnetization)
         # Volts per Angstrom, matching the eV/A this class reports everywhere. Molecular only --
         # and the periodic accessors raise rather than compute a field-free answer, because
         # nothing under `pbc` carries a field and passing one through would drop it silently.
-        self.field = None if field is None else [float(v) for v in np.asarray(field).reshape(-1)]
+        self._assign("field", field)
+        super().__init__(**kwargs)
         # The heavy results that are not ASE properties, each with the geometry it was computed
         # at. See `_memo`.
         self._heavy = {}
         # What the model selectors were at the last `calculate`. See `check_state`.
         self._selectors_at_calculate = None
+
+    # What `Calculator.__init__` takes, and what `set` and the constructor here take.
+    _ase_arguments = frozenset({"restart", "ignore_bad_restart_file", "label", "atoms", "directory"})
+    _parameters = (
+        "charge",
+        "multiplicity",
+        "reference",
+        "method",
+        "kpts",
+        "smearing_ev",
+        "magnetization",
+        "field",
+    )
+
+    def _assign(self, name, value):
+        if name in ("charge", "multiplicity"):
+            value = native._whole(value, name)
+        elif name in ("reference", "method", "magnetization"):
+            value = str(value)
+        elif name == "kpts":
+            value = native._mesh(value)
+        elif name == "smearing_ev":
+            value = float(value)
+        else:
+            value = None if value is None else [float(v) for v in np.asarray(value).reshape(-1)]
+        setattr(self, name, value)
+
+    def set(self, **kwargs):
+        """Change parameters, as in ``calc.set(charge=1)``; the results are computed anew."""
+        unknown = set(kwargs) - set(self._parameters)
+        if unknown:
+            raise TypeError(
+                f"PM3 has no parameter {', '.join(sorted(unknown))}; it takes "
+                f"{', '.join(self._parameters)}"
+            )
+        before = self.todict(skip_default=False)
+        for name, value in kwargs.items():
+            self._assign(name, value)
+        after = self.todict(skip_default=False)
+        changed = {name: after[name] for name in after if after[name] != before[name]}
+        if changed:
+            self.reset()
+        return changed
+
+    def todict(self, skip_default=True):
+        """The parameters, as ASE stores them beside a structure in a database or a trajectory."""
+        default = {
+            "charge": 0,
+            "multiplicity": 1,
+            "reference": "auto",
+            "method": "pm3",
+            "kpts": None,
+            "smearing_ev": 0.0,
+            "magnetization": "fixed",
+            "field": None,
+        }
+        values = {name: getattr(self, name) for name in self._parameters}
+        if skip_default:
+            values = {name: v for name, v in values.items() if v != default[name]}
+        return values
 
     def _selectors(self):
         """Everything other than the structure that changes the answer."""
@@ -204,10 +273,10 @@ class PM3(Calculator):
         key = self._fingerprint(atoms, extra)
         cached = self._heavy.get(name)
         if cached is not None and cached[0] == key:
-            return cached[1]
+            return copy.deepcopy(cached[1])
         value = compute()
         self._heavy[name] = (key, value)
-        return value
+        return copy.deepcopy(value)
 
     @staticmethod
     def _is_periodic(atoms):
@@ -233,6 +302,24 @@ class PM3(Calculator):
                 f"{what} cannot carry a uniform electric field: `-F.r` is not lattice-periodic, "
                 "so the energy per cell would depend on which cell was chosen. Drop `field=`, "
                 "or run the molecular path, which does carry one."
+            )
+
+    def _refuse_sampling(self, what, instead="", kpts=False):
+        """Refuse what the calculator is set to and ``what`` would leave out.
+
+        These are computed at the Gamma point with every orbital full or empty. A result for that
+        in place of the k-points or the smearing asked for would look like any other.
+        """
+        ignored = []
+        if not kpts and self.kpts is not None and any(k != 1 for k in self.kpts):
+            ignored.append(f"kpts={self.kpts}")
+        if self.smearing_ev != 0.0:
+            ignored.append(f"smearing_ev={self.smearing_ev}")
+        if self.magnetization.lower() != "fixed":
+            ignored.append(f"magnetization={self.magnetization!r}")
+        if ignored:
+            raise NotImplementedError(
+                f"{what} would ignore {' and '.join(ignored)} of this calculator.{instead}"
             )
 
     def _periodic_args(self, atoms):
@@ -277,6 +364,7 @@ class PM3(Calculator):
 
     def _args(self, atoms):
         atoms = self._bound(atoms)
+        self._refuse_sampling("the calculation of a molecule (atoms.pbc is not set)")
         return (
             atoms.get_atomic_numbers(),
             atoms.get_positions(),  # A
@@ -325,7 +413,15 @@ class PM3(Calculator):
         self.results["forces"] = np.asarray(f["forces_ev_per_angstrom"], dtype=float)
         stress = f["stress_ev_per_angstrom3"]
         if stress is not None:
-            self.results["stress"] = np.asarray(stress, dtype=float)
+            # The native stress of a slab is per area and that of a chain per length. ASE's is
+            # `dE/d(strain) / atoms.get_volume()` always, and its cell filters multiply by that
+            # volume again.
+            cell = np.asarray(self.atoms.get_cell(), dtype=float)
+            volume = abs(np.linalg.det(cell))
+            if volume > 0.0:
+                along = cell[np.asarray(self.atoms.get_pbc(), dtype=bool)]
+                measure = np.sqrt(np.linalg.det(along @ along.T))
+                self.results["stress"] = np.asarray(stress, dtype=float) * (measure / volume)
         self.results["energy"] = f["energy_ev"]
         self.results["charges"] = np.asarray(f["charges"], dtype=float)
         self.results["heat_of_formation_kcal"] = f["heat_of_formation_kcal"]
@@ -416,6 +512,13 @@ class PM3(Calculator):
         than returning zeros there: a silently zero stress would let a
         variable-cell relaxation "converge" against something never computed.
         """
+        target = self._bound(atoms if atoms is not None else self.atoms)
+        if self._is_periodic(target) and target.cell.rank < 3:
+            raise PropertyNotImplementedError(
+                "ASE's stress is per volume, and this cell has none: give the directions that are "
+                "not periodic a length too, or use pm3_rs.native.periodic_forces, which reports "
+                "the stress of a slab per area and that of a chain per length."
+            )
         return self.get_property("stress", atoms)
 
     def get_phonons(
@@ -458,6 +561,14 @@ class PM3(Calculator):
         # had -- the kind of break that produces a confusing error at best and a wrong answer at
         # worst.
         mesh = self.kpts if kpts is None else kpts
+        if q is None:
+            if mesh is not None and any(int(k) != 1 for k in np.asarray(mesh).reshape(-1)):
+                q = [0.0, 0.0, 0.0]
+            else:
+                mesh = None
+                self._refuse_sampling("the Gamma-point Hessian", " Pass q=[0, 0, 0].", kpts=True)
+        elif self.magnetization.lower() != "fixed":
+            self._refuse_sampling("a phonon calculation", kpts=True)
         key = (
             None if q is None else tuple(float(v) for v in np.asarray(q).reshape(-1)),
             None if mesh is None else tuple(int(k) for k in np.asarray(mesh).reshape(-1)),
@@ -483,6 +594,7 @@ class PM3(Calculator):
                 method=self.method,
                 q=q,
                 kpts=mesh,
+                smearing_ev=self.smearing_ev if q is not None else 0.0,
                 lo_to_direction=lo_to_direction,
                 cphf_max_iter=cphf_max_iter,
             ),
@@ -536,6 +648,11 @@ class PM3(Calculator):
         if not self._is_periodic(atoms):
             raise RuntimeError("relax needs a periodic structure (set atoms.pbc and a cell)")
         self._refuse_periodic_field("a variable-cell relaxation")
+        self._refuse_sampling(
+            "relax()",
+            " It works at the Gamma point; with k-points use one of ASE's optimizers, on "
+            "ase.filters.FrechetCellFilter(atoms) to relax the cell as well.",
+        )
         return native.relax(
             atoms.get_atomic_numbers(),
             atoms.get_positions(),
@@ -568,6 +685,7 @@ class PM3(Calculator):
         """
         atoms = self._bound(atoms if atoms is not None else self.atoms)
         cell = np.asarray(atoms.get_cell(), dtype=float) if self._is_periodic(atoms) else None
+        self._refuse_sampling("divide-and-conquer", " It has a smearing_ev argument of its own.")
         result = native.divide_and_conquer(
             atoms.get_atomic_numbers(),
             atoms.get_positions(),
@@ -600,6 +718,7 @@ class PM3(Calculator):
         """
         atoms = self._bound(atoms if atoms is not None else self.atoms)
         cell = np.asarray(atoms.get_cell(), dtype=float) if self._is_periodic(atoms) else None
+        self._refuse_sampling("divide-and-conquer", " It has a smearing_ev argument of its own.")
         result = native.divide_and_conquer_forces(
             atoms.get_atomic_numbers(),
             atoms.get_positions(),
@@ -645,6 +764,7 @@ class PM3(Calculator):
                 "gradient, so a periodic structure would be relaxed at fixed cell without "
                 "saying so. Use relax() for a periodic structure."
             )
+        self._refuse_sampling("divide-and-conquer", " It has a smearing_ev argument of its own.")
         result = native.divide_and_conquer_optimize(
             atoms.get_atomic_numbers(),
             atoms.get_positions(),
@@ -680,6 +800,7 @@ class PM3(Calculator):
                 "dipole is well defined and comes from get_dipole_moment()."
             )
         self._refuse_periodic_field("a Berry phase")
+        self._refuse_sampling("a Berry phase", kpts=True)
         mesh = tuple(kpts) if kpts is not None else (self.kpts if self.kpts else (1, 1, 1))
         return self._memo(
             "berry",
@@ -723,6 +844,7 @@ class PM3(Calculator):
                 "molecule pass PM3(field=...), which uses the ordinary -E.r coupling."
             )
         self._refuse_periodic_field("a Berry-phase finite field")
+        self._refuse_sampling("a Berry-phase finite field", kpts=True)
         return self._memo(
             "finite_field",
             atoms,
@@ -762,6 +884,7 @@ class PM3(Calculator):
                 "get_frequencies()."
             )
         self._refuse_periodic_field("phonon bands")
+        self._refuse_sampling("phonon bands", " It is computed at the Gamma point.")
         return self._memo(
             "phonon_bands",
             atoms,
@@ -807,6 +930,7 @@ class PM3(Calculator):
                 "get_dipole_derivatives(), which is the same quantity without a lattice."
             )
         self._refuse_periodic_field("Born effective charges")
+        self._refuse_sampling("Born effective charges", " It is computed at the Gamma point.")
         return self._memo(
             "born_charges",
             atoms,
@@ -851,6 +975,7 @@ class PM3(Calculator):
                 "calculator does not compute directly."
             )
         self._refuse_periodic_field("a dielectric tensor")
+        self._refuse_sampling("a dielectric tensor", " It is computed at the Gamma point.")
         return self._memo(
             "dielectric",
             atoms,
@@ -933,9 +1058,11 @@ class PM3(Calculator):
         """The three `nao x nao` dipole moment matrices (Bohr, about the centre of mass).
 
         The same operator the reported dipole and the external-field coupling are built from --
-        which is what makes `mu = -dE/dF` hold by construction rather than by coincidence.
+        so `mu = dE/dfield` holds by construction (`field` has MOPAC's sign).
         """
         atoms = self._bound(atoms if atoms is not None else self.atoms)
+        if self._is_periodic(atoms):
+            raise RuntimeError("the dipole operator is molecular: a position is not periodic")
         result = self._memo(
             "dipole_operator",
             atoms,

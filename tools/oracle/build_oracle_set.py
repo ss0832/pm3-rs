@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build the hundred-molecule MOPAC oracle that `tests/mopac_oracle.rs` reads.
 
 Every number in `tests/data/mopac_oracle.tsv` comes out of MOPAC v23.2.5 and nothing
@@ -197,11 +198,14 @@ def water_with_point_charge(sign, distance=3.0):
 
 
 def capped_methyl():
-    """Methane with one hydrogen replaced by `Cb`, MOPAC's capped-bond atom."""
+    """Methane with one hydrogen replaced by `Cb`, MOPAC's capped-bond atom.
+
+    `Cb` has to come first: in any other place MOPAC leaves its resonance sentinel in the energy.
+    """
     d = 0.6276
     return [
-        ("C", 0.0, 0.0, 0.0),
         ("Cb", d, d, d),
+        ("C", 0.0, 0.0, 0.0),
         ("H", -d, -d, d),
         ("H", -d, d, -d),
         ("H", d, -d, -d),

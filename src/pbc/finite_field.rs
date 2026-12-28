@@ -321,6 +321,7 @@ pub fn run_finite_field(
     field: Vec3,
     ff: &FiniteFieldOptions,
 ) -> Result<FiniteFieldResult> {
+    let molecule = &molecule.folded()?;
     let cell = molecule.cell.ok_or_else(|| {
         Pm3Error::InvalidInput("a finite-field calculation needs a cell".to_string())
     })?;
@@ -398,7 +399,8 @@ pub fn run_finite_field(
 
     let basis = crate::basis::Basis::build(molecule, params)?;
     let nao = basis.nao;
-    let setup = crate::pbc::gamma::build_setup(molecule, params, periodic)?;
+    let sampled = periodic.sampled_at(&kpoints);
+    let setup = crate::pbc::gamma::build_setup(molecule, params, &sampled)?;
 
     // Orbital positions, the same NDDO placement the dipole operator and the Berry phase use.
     let mut tau = vec![Vec3::zero(); nao];
@@ -427,8 +429,8 @@ pub fn run_finite_field(
     let mut k_terms: Vec<CMatrix> = (0..kpoints.len())
         .map(|_| CMatrix::zeros(nao, nao))
         .collect();
-    let mut scf =
-        crate::pbc::kscf::run_kpoints_with_terms(molecule, params, options, periodic, &kopt, None)?;
+    let mut scf = crate::pbc::kscf::run_kpoints(molecule, params, options, periodic, &kopt)?;
+    let start = crate::pbc::kscf::Start::Kept(Box::new(scf.converged_density.clone()));
     let mut phase = [0.0_f64; 3];
     let mut converged = false;
     let mut iterations = 0usize;
@@ -446,6 +448,7 @@ pub fn run_finite_field(
             periodic,
             &kopt,
             Some(&k_terms),
+            Some(&start),
         )?;
 
         // The coefficients from the same Hamiltonian the SCF diagonalized: its own Fock plus the
@@ -493,6 +496,7 @@ pub fn run_finite_field(
             let (t1, t2) = ((axis + 1) % 3, (axis + 2) % 3);
             let mut axis_phase = 0.0_f64;
             let mut strings = 0usize;
+            let mut branch = crate::pbc::berry::Branch::default();
 
             for a1 in 0..divisions[t1] {
                 for a2 in 0..divisions[t2] {
@@ -526,7 +530,8 @@ pub fn run_finite_field(
                         running = (running * d) / (running * d).norm();
                         s_inv.push(invert(&s)?);
                     }
-                    axis_phase += running.arg() / (2.0 * std::f64::consts::PI);
+                    axis_phase +=
+                        branch.follow(a2 == 0, running.arg()) / (2.0 * std::f64::consts::PI);
                     strings += 1;
 
                     // `ΔH C(k_j) = i λ (W₊ − W₋)`, then `M = i λ (W₊ − W₋) C_j†`, Hermitized.

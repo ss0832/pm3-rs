@@ -69,7 +69,8 @@
 - Isolated systems as the zero-dimensional case of the same machinery
   (`Cell::isolated`). This gives a large molecule the crystal's `O(N)` near
   field instead of the dense `O(N²)` pair cache, at the cost of the documented
-  Klopman–Ohno switch: 3 µeV per atom, measured, and flat in system size.
+  Klopman–Ohno switch: about 28 µeV per atom in chains of water molecules, and
+  flat in system size.
   The far field beyond 80 Bohr runs over a **multipole tree** rather than every
   pair: an octree whose nodes carry the combined moments of everything beneath
   them, accepted on an absolute error bound rather than an opening angle, and
@@ -110,22 +111,8 @@
 
 ## Where the model gives out, as opposed to the code
 
-> **Still provisional, for a different reason than before.** This section was
-> written while the meshed `D(q)` was known to be wrong, from the two routes not
-> affected by it — a second difference of the total energy and a first difference
-> of the analytic forces — plus Γ-point DFPT, verified against them. **That
-> defect is now fixed** (0.2.4; see [`pbc.md`](pbc.md)), so the mesh is no longer
-> the reason to doubt these numbers.
->
-> What remains is the **geometry**. Every figure below is at the *experimental*
-> lattice constant, which is not PM3's equilibrium, and a Hessian evaluated off a
-> stationary point measures the displacement rather than the curvature of the
-> minimum. Such a figure cannot separate "PM3's lattice constant is off" from
-> "PM3's curvature is off". **Re-measure at relaxed geometries** before treating
-> the quantitative claims as settled — `examples/phonon_structures.rs` finds the
-> relaxed scale first, and is the way to do it. The qualitative claim — that PM3
-> was never fitted to a Madelung lattice and it shows in second derivatives — is
-> not in doubt either way.
+The figures below are at the *experimental* lattice constant, which is not PM3's
+equilibrium. `examples/phonon_structures.rs` finds the relaxed scale first.
 
 These are limits of PM3, not defects to fix here. They are listed because a
 result that is **computed correctly and physically wrong** is the most expensive
@@ -135,16 +122,14 @@ kind to hand someone: nothing about the output says so.
   geometries, dipoles and ionization potentials. Nothing in the
   parameterization saw a Madelung lattice, and it shows in second derivatives.
 
-  Measured, at the experimental lattice constants, with three independent
-  routes agreeing (a second difference of the total energy, a first difference
-  of the analytic forces, and Γ-point DFPT):
+  Measured at the experimental lattice constants with a `3×3×3` mesh:
 
-  | | PM3, Γ | experiment |
+  | | PM3 | experiment |
   |---|---:|---:|
-  | NaCl, TO | **+217 cm⁻¹** | 164 cm⁻¹ |
+  | NaCl, TO | **+205 cm⁻¹** | 164 cm⁻¹ |
   | MgO, TO | **−1043 cm⁻¹** | +401 cm⁻¹ |
 
-  NaCl is about 30% high — the right order and the right sign, which is all a
+  NaCl is about 25% high — the right order and the right sign, which is all a
   molecular parameterization owes an ionic crystal. **MgO is qualitatively
   wrong**: PM3 predicts that rocksalt MgO is unstable against the optical
   distortion, and an energy scan with no derivative code in it agrees, dropping
@@ -154,12 +139,6 @@ kind to hand someone: nothing about the output says so.
   Check a lattice-dynamics result against the structure being a minimum before
   reading anything into it.
 
-- **Covalent semiconductors at their primitive cell.** Diamond and silicon —
-  the two crystals with the cleanest phonon measurements — do not reach a
-  phonon at all: the SCF stalls at the 200-iteration cap on the primitive cell
-  with a `3×3×3` mesh, at density residuals of `3.7e-5` and `5.5e-4` against a
-  `1e-7` tolerance. Stalls, not divergences.
-
 ## Out of scope
 
 - Genuine linear scaling. `DcOptions::long_range_cutoff` makes the near field
@@ -168,7 +147,7 @@ kind to hand someone: nothing about the output says so.
   cloud is collapsed onto its multipole moments instead of being summed site by
   site. The measured log-log slope is **1.16** over 360 to 2880 atoms — not 1,
   and just past the 1.15 the plan set. It buys **86×** over full
-  diagonalization at 2880 atoms, at about 28 µeV per atom, a figure that does
+  diagonalization at 2880 atoms of water, at about 28 µeV per atom, a figure that does
   not grow with the system. The *memory* is linear: the eight `nao × nao`
   matrices the SCF loop held are stored on the sparsity pattern instead, at a
   measured log-log slope of 1.06 against the dense form's 2.00. See
@@ -214,8 +193,20 @@ Two things that set is there to catch, both found the first time it ran:
 - **A converged SCF is not necessarily the ground state.** Seven of the 189
   reached an excited solution — self-consistent, obeying the aufbau principle
   among its own eigenvalues, and up to 279 kcal/mol high. `ScfStability::Auto`
-  (the default since 0.2.5) re-solves from other starting points when the frontier
+  (the default) re-solves from other starting points when the frontier
   gap is small and keeps the lowest.
+- **Some low solutions of MOPAC are passed over.** In PM3 a sodium atom can take
+  up several electrons too many (−2.8 e in the anion NaCl⁻, below −4 e in larger
+  systems) at less energy than a chemically sensible arrangement. The search for
+  the ground state does not go looking for such states, unless the first
+  iteration ends there by itself. The limit is an atom that holds more than 2.2
+  electrons beyond its neutral count. So for a few systems with Na, Ga, or In the
+  energy is above MOPAC's: of 1999 compared, NaCl⁻ by 37.8 kcal/mol and three
+  random clusters of atoms with Na or Ga by 3, 155, and 233.
+- **The halogen-bond term leaves bonds alone.** MOPAC adds its exponential to
+  covalently bound pairs too, where it is thousands of kcal/mol. Here it is faded
+  out between 1.35 and 1.20 times the sum of the covalent radii, left out for two
+  atoms bonded to a third, and never exceeds 25 kcal/mol for one contact.
 - **MOPAC's default is not PM3.** MOPAC applies its `MMOK` amide correction unless
   given `NOMM`. The oracle is generated with `NOMM`; pm3-rs defaults `mmok` off and
   offers it as `method="pm3+mmok"` for reproducing a MOPAC default run.
@@ -237,6 +228,42 @@ internal consistency instead — supercell folding, the Madelung constant, Ewald
 against direct lattice summation in each dimension, the isolated-molecule limit,
 and analytic derivatives against finite differences. `docs/pbc.md` lists what is
 checked and to what tolerance.
+
+## Known limits
+
+- **The lowest state is looked for, not proven.** The SCF is started from several
+  densities and the lowest result is kept. Nothing shows that no lower one
+  exists. The search is least complete for a k-mesh over a narrow cell: compare
+  with a denser mesh or a supercell, whose energy per cell should agree.
+- A cell with an open shell, and `phonon_bands` of a cell with an odd number of
+  electrons, take the high-spin arrangement of the supercell.
+- Phonons at a wavevector where the bands close the gap that the sampled points
+  have are refused.
+- In a cell narrower than twice the reach of the exchange, the images share it
+  with weights that depend on the geometry. While they are changing, the second
+  derivatives at `q = 0` come from differences of the forces, and those at other
+  wavevectors and the Born charges are refused.
+
+## What is proven
+
+`src/proofs.rs` holds statements about the integer bookkeeping that the model checker
+[Kani](https://model-checking.github.io/kani/) proves for **every** input in a range, not
+for samples of it. Run them with
+`cargo kani -Z unstable-options --ignore-global-asm`.
+
+| Statement | Range |
+|---|---|
+| Two orbital pairs share a place in packed storage only if they are the same pair, and no place is out of bounds | indices below 4096 |
+| Both numberings of the 45 pairs of an spd shell use each number once | all 9 orbitals |
+| The neighbour list keeps exactly one of the two views of a pair of atoms, and never an atom with itself | every atom index, every 32-bit translation but `i32::MIN` |
+| The points of a mesh lie in one cell, differ, and have their negatives in the mesh | up to 24 points per axis, through Γ or half a step beside it |
+| The SCF history has two to eight members and fits its memory budget wherever two do | multiples of 64 up to 16320 orbitals, budgets up to 65535 MB |
+| A workspace size is exact, or larger than any budget where it does not fit | any three extents, exact below 2¹⁶ |
+| Packing a symmetric or antisymmetric matrix loses nothing | 2×2 and 3×3, any numbers |
+| A chunk of Hessian responses fits the memory that is left and is never empty | budgets up to 3 MB |
+
+Nothing is proven about the chemistry, about rounding, or about code that is not named
+here. That is what the tests are for.
 
 ## Units
 

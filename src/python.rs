@@ -7,20 +7,120 @@
 //! native surface — plus convenience eV and kcal/mol fields. Input coordinates
 //! are Ångström (the common Python convention). The eV/Å ASE boundary is
 //! applied in the pure-Python `pm3_rs.ase` layer.
+//!
+//! Every calculation goes through `run`, which releases the interpreter, answers Ctrl-C, turns
+//! a panic into an ordinary exception and works in a forked child.
 
 use crate::constants::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM, EV_TO_HARTREE};
 use crate::corrections::Variant;
+use crate::error::Result;
 use crate::gradient::closed_form_gradient;
+use crate::interrupt::Token;
 use crate::optimizer::{optimize as opt_geom, OptOptions};
 use crate::params::Pm3Parameters;
 use crate::scf::{run_pm3, Pm3Options, Reference};
 use crate::system::{Atom, Molecule};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 fn to_py_err(e: crate::error::Pm3Error) -> PyErr {
     PyValueError::new_err(e.to_string())
+}
+
+/// The process the module was imported in.
+static HOME: OnceLock<u32> = OnceLock::new();
+
+/// Run `f` on a thread pool that exists in this process.
+///
+/// `fork` copies the memory of rayon's global pool and none of its threads, so a child that uses
+/// the pool of its parent waits for ever. `multiprocessing` forks by default on Linux up to
+/// Python 3.13. A child gets a pool of its own, which its own children in turn do not reuse.
+fn in_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    static CHILD: Mutex<Option<(u32, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+    let here = std::process::id();
+    if HOME.get().is_none_or(|&home| home == here) {
+        return f();
+    }
+    let pool = {
+        let mut slot = CHILD.lock().unwrap_or_else(|e| e.into_inner());
+        match &*slot {
+            Some((pid, pool)) if *pid == here => Some(pool.clone()),
+            _ => {
+                let pool = rayon::ThreadPoolBuilder::new().build().ok().map(Arc::new);
+                // The parent's pool is not this process's to shut down: joining threads that do
+                // not exist would hang here instead.
+                std::mem::forget(slot.take());
+                *slot = pool.clone().map(|p| (here, p));
+                pool
+            }
+        }
+    };
+    match pool {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// Run a calculation with the interpreter released.
+///
+/// The work is done on a thread of its own while this one asks the interpreter for signals, which
+/// only the main thread is told about. A Ctrl-C stops the calculation at its next iteration and
+/// comes out as `KeyboardInterrupt`; a panic comes out as `RuntimeError`, which `except
+/// Exception` catches, unlike pyo3's own `PanicException`.
+fn run<T: Send>(py: Python<'_>, f: impl FnOnce() -> Result<T> + Send) -> PyResult<T> {
+    const STACK: usize = 16 << 20;
+    const LOOK: Duration = Duration::from_millis(50);
+    let token = Token::new();
+    let mut signal: Option<PyErr> = None;
+    let outcome = py.detach(|| {
+        std::thread::scope(|scope| {
+            let (done, finished) = channel();
+            let token = &token;
+            let worker = std::thread::Builder::new()
+                .name("pm3-rs".to_string())
+                .stack_size(STACK)
+                .spawn_scoped(scope, move || {
+                    let result = catch_unwind(AssertUnwindSafe(|| in_pool(|| token.scope(f))));
+                    // Nobody is there to listen only if the scope is unwinding.
+                    let _ = done.send(());
+                    result
+                })?;
+            while finished.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
+                if signal.is_none() {
+                    signal = Python::try_attach(|py| py.check_signals().err()).flatten();
+                    if signal.is_some() {
+                        token.stop();
+                    }
+                }
+            }
+            Ok::<_, std::io::Error>(worker.join())
+        })
+    });
+    if let Some(signal) = signal {
+        return Err(signal);
+    }
+    let panicked = |payload: Box<dyn std::any::Any + Send>| {
+        let what = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        PyRuntimeError::new_err(format!(
+            "internal error in pm3-rs, please report it: {what}"
+        ))
+    };
+    match outcome {
+        Ok(Ok(Ok(result))) => result.map_err(to_py_err),
+        Ok(Ok(Err(payload))) | Ok(Err(payload)) => Err(panicked(payload)),
+        Err(e) => Err(PyRuntimeError::new_err(format!(
+            "cannot start a thread: {e}"
+        ))),
+    }
 }
 
 /// Parse the `reference` string ("auto" | "rhf" | "uhf", case-insensitive).
@@ -259,21 +359,17 @@ fn single_point(
     reference: &str,
     method: &str,
     field: Option<Vec<f64>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
-    let r = run_pm3(
-        &mol,
-        &params,
-        &options_with_field(
-            charge,
-            multiplicity,
-            parse_reference(reference)?,
-            method,
-            field,
-        )?,
-    )
-    .map_err(to_py_err)?;
+    let run_options = options_with_field(
+        charge,
+        multiplicity,
+        parse_reference(reference)?,
+        method,
+        field,
+    )?;
+    let r = run(py, || run_pm3(&mol, &params, &run_options))?;
     let d = PyDict::new(py);
     d.set_item("energy_hartree", r.total_ev * EV_TO_HARTREE)?;
     d.set_item("energy_ev", r.total_ev)?;
@@ -305,21 +401,17 @@ fn gradient(
     reference: &str,
     method: &str,
     field: Option<Vec<f64>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
-    let g = closed_form_gradient(
-        &mol,
-        &params,
-        &options_with_field(
-            charge,
-            multiplicity,
-            parse_reference(reference)?,
-            method,
-            field,
-        )?,
-    )
-    .map_err(to_py_err)?;
+    let run_options = options_with_field(
+        charge,
+        multiplicity,
+        parse_reference(reference)?,
+        method,
+        field,
+    )?;
+    let g = run(py, || closed_form_gradient(&mol, &params, &run_options))?;
     let grad_au: Vec<[f64; 3]> = g
         .gradient
         .iter()
@@ -365,21 +457,17 @@ fn forces(
     reference: &str,
     method: &str,
     field: Option<Vec<f64>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
-    let g = closed_form_gradient(
-        &mol,
-        &params,
-        &options_with_field(
-            charge,
-            multiplicity,
-            parse_reference(reference)?,
-            method,
-            field,
-        )?,
-    )
-    .map_err(to_py_err)?;
+    let run_options = options_with_field(
+        charge,
+        multiplicity,
+        parse_reference(reference)?,
+        method,
+        field,
+    )?;
+    let g = run(py, || closed_form_gradient(&mol, &params, &run_options))?;
     // forces = −gradient.
     let f_au: Vec<[f64; 3]> = g
         .forces
@@ -447,27 +535,29 @@ fn optimize(
     field: Option<Vec<f64>>,
     max_steps: usize,
     force_tol: Option<f64>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
     let defaults = OptOptions::default();
-    let res = opt_geom(
-        &mol,
-        &params,
-        &options_with_field(
-            charge,
-            multiplicity,
-            parse_reference(reference)?,
-            method,
-            field,
-        )?,
-        &OptOptions {
-            max_iter: max_steps,
-            gtol: force_tol.map_or(defaults.gtol, crate::constants::force_tol_to_au),
-            ..defaults
-        },
-    )
-    .map_err(to_py_err)?;
+    let run_options = options_with_field(
+        charge,
+        multiplicity,
+        parse_reference(reference)?,
+        method,
+        field,
+    )?;
+    let res = run(py, || {
+        opt_geom(
+            &mol,
+            &params,
+            &run_options,
+            &OptOptions {
+                max_iter: max_steps,
+                gtol: force_tol.map_or(defaults.gtol, crate::constants::force_tol_to_au),
+                ..defaults
+            },
+        )
+    })?;
     let coords: Vec<[f64; 3]> = res
         .molecule
         .atoms
@@ -509,25 +599,22 @@ fn frequencies(
     method: &str,
     field: Option<Vec<f64>>,
     cphf_max_iter: Option<usize>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
-    let vib = crate::hessian::vibrational_analysis(
-        &mol,
-        &params,
-        &with_cphf_cap(
-            options_with_field(
-                charge,
-                multiplicity,
-                parse_reference(reference)?,
-                method,
-                field,
-            )?,
-            cphf_max_iter,
+    let run_options = with_cphf_cap(
+        options_with_field(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            method,
+            field,
         )?,
-        1.0e-3,
-    )
-    .map_err(to_py_err)?;
+        cphf_max_iter,
+    )?;
+    let vib = run(py, || {
+        crate::hessian::vibrational_analysis(&mol, &params, &run_options, 1.0e-3)
+    })?;
 
     // The modes and the masses that de-weight them. `VibrationalModes::modes` is in
     // **mass-weighted** coordinates, so the Cartesian displacement of mode `m` is
@@ -572,21 +659,17 @@ fn orbitals(
     reference: &str,
     method: &str,
     field: Option<Vec<f64>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
-    let result = run_pm3(
-        &mol,
-        &params,
-        &options_with_field(
-            charge,
-            multiplicity,
-            parse_reference(reference)?,
-            method,
-            field,
-        )?,
-    )
-    .map_err(to_py_err)?;
+    let run_options = options_with_field(
+        charge,
+        multiplicity,
+        parse_reference(reference)?,
+        method,
+        field,
+    )?;
+    let result = run(py, || run_pm3(&mol, &params, &run_options))?;
     let basis = crate::basis::Basis::build(&mol, &params).map_err(to_py_err)?;
 
     // Which atom and which function each row of the coefficient matrix is. Without this a
@@ -703,25 +786,22 @@ fn hessian(
     method: &str,
     field: Option<Vec<f64>>,
     cphf_max_iter: Option<usize>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
-    let h = crate::hessian::analytic_hessian(
-        &mol,
-        &params,
-        &with_cphf_cap(
-            options_with_field(
-                charge,
-                multiplicity,
-                parse_reference(reference)?,
-                method,
-                field,
-            )?,
-            cphf_max_iter,
+    let run_options = with_cphf_cap(
+        options_with_field(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            method,
+            field,
         )?,
-        1.0e-3,
-    )
-    .map_err(to_py_err)?;
+        cphf_max_iter,
+    )?;
+    let h = run(py, || {
+        crate::hessian::analytic_hessian(&mol, &params, &run_options, 1.0e-3)
+    })?;
     let n = h.rows;
     let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n);
     for i in 0..n {
@@ -736,6 +816,17 @@ fn hessian(
     d.set_item("hessian_hartree_per_bohr2", rows)?;
     d.set_item("ndof", n)?;
     Ok(d.into())
+}
+
+/// Whether the Γ-point SCF answers this, which fills the orbitals from below at a fixed multiplicity.
+fn gamma_alone(
+    spec: &crate::pbc::kpoints::KpointSpec,
+    smearing_ev: f64,
+    magnetization: crate::pbc::kscf::Magnetization,
+) -> bool {
+    *spec == crate::pbc::kpoints::KpointSpec::Gamma
+        && smearing_ev == 0.0
+        && magnetization == crate::pbc::kscf::Magnetization::Fixed
 }
 
 /// Periodic single point. `cell` is three lattice vectors as rows, in Ångström.
@@ -759,18 +850,20 @@ fn periodic_single_point(
     method: &str,
     smearing_ev: f64,
     magnetization: &str,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
     let options = options(charge, multiplicity, parse_reference(reference)?, method)?;
     let periodic = crate::pbc::gamma::PeriodicOptions::default();
     let spec = parse_kpoints(kpts)?;
+    let magnetization = parse_magnetization(magnetization)?;
 
     let d = PyDict::new(py);
-    if spec == crate::pbc::kpoints::KpointSpec::Gamma && smearing_ev == 0.0 {
-        let r =
-            crate::pbc::gamma::run_gamma(&mol, &params, &options, &periodic).map_err(to_py_err)?;
+    if gamma_alone(&spec, smearing_ev, magnetization) {
+        let r = run(py, || {
+            crate::pbc::gamma::run_gamma(&mol, &params, &options, &periodic)
+        })?;
         d.set_item("energy_hartree", r.total_ev * EV_TO_HARTREE)?;
         d.set_item("energy_ev", r.total_ev)?;
         d.set_item("heat_of_formation_kcal", r.heat_of_formation_kcal)?;
@@ -815,10 +908,11 @@ fn periodic_single_point(
         let kopt = crate::pbc::kscf::KpointOptions {
             spec,
             smearing_ev,
-            magnetization: parse_magnetization(magnetization)?,
+            magnetization,
         };
-        let r = crate::pbc::kscf::run_kpoints(&mol, &params, &options, &periodic, &kopt)
-            .map_err(to_py_err)?;
+        let r = run(py, || {
+            crate::pbc::kscf::run_kpoints(&mol, &params, &options, &periodic, &kopt)
+        })?;
         d.set_item("energy_hartree", r.total_ev * EV_TO_HARTREE)?;
         d.set_item("energy_ev", r.total_ev)?;
         d.set_item("heat_of_formation_kcal", r.heat_of_formation_kcal)?;
@@ -870,7 +964,7 @@ fn periodic_forces(
     method: &str,
     smearing_ev: f64,
     magnetization: &str,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
@@ -897,9 +991,10 @@ fn periodic_forces(
         gamma_margin,
         converged,
         entropy_ts_ev,
-    ) = if spec == crate::pbc::kpoints::KpointSpec::Gamma && smearing_ev == 0.0 {
-        let g = crate::pbc::gradient::periodic_gradient(&mol, &params, &options, &periodic)
-            .map_err(to_py_err)?;
+    ) = if gamma_alone(&spec, smearing_ev, magnetization) {
+        let g = run(py, || {
+            crate::pbc::gradient::periodic_gradient(&mol, &params, &options, &periodic)
+        })?;
         (
             g.energy_ev,
             g.gradient,
@@ -918,8 +1013,9 @@ fn periodic_forces(
             smearing_ev,
             magnetization,
         };
-        let g = crate::pbc::kscf::kpoint_gradient(&mol, &params, &options, &periodic, &kopt)
-            .map_err(to_py_err)?;
+        let g = run(py, || {
+            crate::pbc::kscf::kpoint_gradient(&mol, &params, &options, &periodic, &kopt)
+        })?;
         (
             g.energy_ev,
             g.gradient,
@@ -959,20 +1055,21 @@ fn periodic_forces(
     d.set_item("gamma_margin_bohr", gamma_margin)?;
     d.set_item("converged", converged)?;
     match stress {
-        Some(s) => d.set_item("stress_ev_per_angstrom3", voigt_ev_per_angstrom3(&s))?,
+        Some(s) => d.set_item("stress_ev_per_angstrom3", voigt_ev_per_angstrom3(&s, &mol))?,
         None => d.set_item("stress_ev_per_angstrom3", py.None())?,
     }
     Ok(d.into())
 }
 
-/// A stress tensor in eV/Bohr³ as the 6-component Voigt vector in eV/Å³ that ASE expects.
+/// A stress tensor in eV/Bohr³ as the 6-component Voigt vector in eV/Å³ that ASE expects: the order
+/// `(xx, yy, zz, yz, xz, xy)`, the off-diagonal pairs symmetrized.
 ///
-/// Shared rather than written out at each call site: the order `(xx, yy, zz, yz, xz, xy)`, the
-/// symmetrization of the off-diagonal pairs and the *cube* of the length conversion are three
-/// separate things to get wrong, and a second copy is a second place for them to drift.
-fn voigt_ev_per_angstrom3(stress: &crate::math::Mat3) -> Vec<f64> {
-    let per_volume = ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR;
-    let at = |alpha: usize, beta: usize| stress.col[beta].to_array()[alpha] * per_volume;
+/// The stress of a slab is an energy per area and that of a chain one per length, so what they come
+/// out in is eV/Å² and eV/Å.
+fn voigt_ev_per_angstrom3(stress: &crate::math::Mat3, molecule: &Molecule) -> Vec<f64> {
+    let dimensions = molecule.cell.map_or(3, |c| c.n_periodic());
+    let per_measure = ANGSTROM_TO_BOHR.powi(dimensions as i32);
+    let at = |alpha: usize, beta: usize| stress.col[beta].to_array()[alpha] * per_measure;
     vec![
         at(0, 0),
         at(1, 1),
@@ -1004,7 +1101,7 @@ fn phonons(
     smearing_ev: f64,
     lo_to_direction: Option<Vec<f64>>,
     cphf_max_iter: Option<usize>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
@@ -1019,6 +1116,12 @@ fn phonons(
     // alongside the frequencies. A wavevector goes through the dynamical matrix instead, where
     // there is no acoustic sum rule to report away from Γ and no separate SCF energy to attach.
     let Some(q_frac) = q else {
+        if kpts.as_ref().is_some_and(|k| k.iter().any(|&n| n != 1)) || smearing_ev != 0.0 {
+            return Err(PyValueError::new_err(
+                "without a q this is the Gamma-point Hessian, which would ignore kpts and \
+                 smearing_ev; pass q=[0, 0, 0] for the phonons at Gamma on a mesh",
+            ));
+        }
         if lo_to_direction.is_some() {
             return Err(PyValueError::new_err(
                 "lo_to_direction needs a q to be the limit of. Pass q=[0, 0, 0] to ask for the \
@@ -1027,8 +1130,9 @@ fn phonons(
                  to take.",
             ));
         }
-        let result = crate::pbc::hessian::periodic_phonons(&mol, &params, &options, &periodic)
-            .map_err(to_py_err)?;
+        let result = run(py, || {
+            crate::pbc::hessian::periodic_phonons(&mol, &params, &options, &periodic)
+        })?;
         d.set_item("frequencies_cm", result.frequencies_cm)?;
         // The polarization vectors, mode-major so `modes[m]` is one mode's displacement pattern.
         // The Rust matrix is mode-per-*column*; transposing here is what makes the Python side
@@ -1057,8 +1161,26 @@ fn phonons(
     // and carries out the Hermitian defect — the number that moves first if a phase is wrong,
     // and which `dynamical_matrix` and the CLI both report. Reporting it from two of the three
     // entry points is how a caller ends up trusting the one that stayed quiet.
+    let direction = match &lo_to_direction {
+        None => None,
+        Some(d) if d.len() == 3 => Some(crate::math::Vec3::new(d[0], d[1], d[2])),
+        Some(_) => {
+            return Err(PyValueError::new_err(
+                "lo_to_direction takes three Cartesian components",
+            ));
+        }
+    };
+    if direction.is_some() && q_frac.iter().any(|q| (q - q.round()).abs() > 1.0e-9) {
+        return Err(PyValueError::new_err(
+            "lo_to_direction is the direction of the limit q -> 0, so it goes with q=[0, 0, 0]; \
+             the matrix at any other q has the long-range field in it already",
+        ));
+    }
+    let on_mesh = kpts.is_some();
     let matrix = match kpts {
-        None => crate::pbc::dfpt::dynamical_matrix(&mol, &params, &options, &periodic, q_frac),
+        None => run(py, || {
+            crate::pbc::dfpt::dynamical_matrix(&mol, &params, &options, &periodic, q_frac)
+        })?,
         Some(_) => {
             // `smearing_ev` is here because the response's own refusal names it: a gapless mesh
             // makes the energy denominators singular and the error says to set this. Until it
@@ -1068,34 +1190,29 @@ fn phonons(
                 smearing_ev,
                 ..Default::default()
             };
-            crate::pbc::dfpt::dynamical_matrix_on_mesh(
-                &mol, &params, &options, &periodic, &kopt, q_frac,
-            )
+            run(py, || match direction {
+                None => crate::pbc::dfpt::dynamical_matrix_on_mesh(
+                    &mol, &params, &options, &periodic, &kopt, q_frac,
+                ),
+                Some(direction) => crate::pbc::lo_to::longitudinal_limit_on_mesh(
+                    &mol, &params, &options, &periodic, &kopt, direction,
+                ),
+            })?
         }
-    }
-    .map_err(to_py_err)?;
+    };
     let mut matrix = matrix;
-    // The non-analytic term, if a direction was named. `D(q)` here carries only the microscopic
-    // field — the macroscopic `G = 0` member is excluded from the response, because keeping it
-    // makes the acoustic sum rule diverge — so this is what restores the longitudinal limit.
+    // At Γ itself the long-range field is left out, and the non-analytic term restores it.
+    if let Some(direction) = direction.filter(|_| !on_mesh) {
+        let born = run(py, || {
+            crate::pbc::born::born_charges(&mol, &params, &options, &periodic)
+        })?;
+        let tensors = run(py, || {
+            crate::pbc::dielectric::dielectric_tensor(&mol, &params, &options, &periodic)
+        })?;
+        crate::pbc::lo_to::add_non_analytic(&mut matrix, &mol, direction, &born, tensors.epsilon)
+            .map_err(to_py_err)?;
+    }
     if let Some(direction) = lo_to_direction {
-        if direction.len() != 3 {
-            return Err(PyValueError::new_err(
-                "lo_to_direction takes three Cartesian components",
-            ));
-        }
-        let born = crate::pbc::born::born_charges(&mol, &params, &options, &periodic)
-            .map_err(to_py_err)?;
-        let tensors = crate::pbc::dielectric::dielectric_tensor(&mol, &params, &options, &periodic)
-            .map_err(to_py_err)?;
-        crate::pbc::lo_to::add_non_analytic(
-            &mut matrix,
-            &mol,
-            crate::math::Vec3::new(direction[0], direction[1], direction[2]),
-            &born,
-            tensors.epsilon,
-        )
-        .map_err(to_py_err)?;
         d.set_item("lo_to_direction", direction)?;
     }
     let (frequencies, modes) = crate::pbc::dfpt::modes_of(&matrix).map_err(to_py_err)?;
@@ -1150,7 +1267,7 @@ fn bands(
     method: &str,
     smearing_ev: f64,
     magnetization: &str,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
@@ -1177,10 +1294,12 @@ fn bands(
         });
     }
     let periodic = crate::pbc::gamma::PeriodicOptions::default();
-    let scf = crate::pbc::kscf::run_kpoints(&mol, &params, &options, &periodic, &kopt)
-        .map_err(to_py_err)?;
-    let result = crate::pbc::kscf::band_structure(&mol, &params, &periodic, &scf, &points)
-        .map_err(to_py_err)?;
+    let scf = run(py, || {
+        crate::pbc::kscf::run_kpoints(&mol, &params, &options, &periodic, &kopt)
+    })?;
+    let result = run(py, || {
+        crate::pbc::kscf::band_structure(&mol, &params, &periodic, &scf, &points)
+    })?;
     // The horizontal axis. `distances` is the cumulative Cartesian path length (1/Bohr), which
     // is what makes segments of different reciprocal length look different on a plot; without it
     // a Python caller can only index the points and gets a band structure whose x-axis is a
@@ -1219,7 +1338,7 @@ fn relax(
     force_tol: f64,
     stress_tol: f64,
     fixed_cell: bool,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
@@ -1238,7 +1357,10 @@ fn relax(
         // documented as eV/Å³ applied as eV/Bohr³, 6.75× looser than asked for, `converged: True`
         // for cells whose stress had never reached the threshold. Both are named functions now.
         gtol: crate::constants::force_tol_to_au(force_tol),
-        stress_tol: crate::constants::stress_tol_to_au(stress_tol),
+        stress_tol: crate::constants::stress_tol_to_au_in(
+            stress_tol,
+            mol.cell.map_or(3, |c| c.n_periodic()),
+        ),
         cell: if fixed_cell {
             crate::pbc::optimize::CellRelaxation::Fixed
         } else {
@@ -1246,14 +1368,15 @@ fn relax(
         },
         ..Default::default()
     };
-    let result = crate::pbc::optimize::relax(
-        &mol,
-        &params,
-        &options,
-        &crate::pbc::gamma::PeriodicOptions::default(),
-        &opt,
-    )
-    .map_err(to_py_err)?;
+    let result = run(py, || {
+        crate::pbc::optimize::relax(
+            &mol,
+            &params,
+            &options,
+            &crate::pbc::gamma::PeriodicOptions::default(),
+            &opt,
+        )
+    })?;
     let d = PyDict::new(py);
     let angstrom: Vec<Vec<f64>> = result
         .molecule
@@ -1315,7 +1438,7 @@ fn divide_and_conquer_optimize(
     field: Option<Vec<f64>>,
     max_steps: usize,
     force_tol: f64,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
     let options = options_with_field(
@@ -1337,8 +1460,9 @@ fn divide_and_conquer_optimize(
         gtol: crate::constants::force_tol_to_au(force_tol),
         ..crate::OptOptions::default()
     };
-    let result =
-        crate::optimizer::optimize_dc(&mol, &params, &options, &dc, &opt).map_err(to_py_err)?;
+    let result = run(py, || {
+        crate::optimizer::optimize_dc(&mol, &params, &options, &dc, &opt)
+    })?;
 
     let coords: Vec<Vec<f64>> = result
         .molecule
@@ -1397,7 +1521,7 @@ fn divide_and_conquer(
     smearing_ev: f64,
     long_range_cutoff: Option<f64>,
     field: Option<Vec<f64>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let periodic_run = cell.is_some();
     attach_cell(&mut mol, cell, pbc)?;
@@ -1435,14 +1559,15 @@ fn divide_and_conquer(
 
     let d = PyDict::new(py);
     if periodic_run {
-        let r = crate::dc::run_dc_gamma(
-            &mol,
-            &params,
-            &options,
-            &crate::pbc::gamma::PeriodicOptions::default(),
-            &dc,
-        )
-        .map_err(to_py_err)?;
+        let r = run(py, || {
+            crate::dc::run_dc_gamma(
+                &mol,
+                &params,
+                &options,
+                &crate::pbc::gamma::PeriodicOptions::default(),
+                &dc,
+            )
+        })?;
         d.set_item("energy_ev", r.total_ev)?;
         d.set_item("energy_hartree", r.total_ev * EV_TO_HARTREE)?;
         d.set_item("heat_of_formation_kcal", r.heat_of_formation_kcal)?;
@@ -1454,7 +1579,7 @@ fn divide_and_conquer(
         d.set_item("n_subsystems", r.n_subsystems)?;
         d.set_item("gamma_margin_bohr", r.gamma_margin)?;
     } else {
-        let r = crate::dc::run_dc(&mol, &params, &options, &dc).map_err(to_py_err)?;
+        let r = run(py, || crate::dc::run_dc(&mol, &params, &options, &dc))?;
         d.set_item("energy_ev", r.total_ev)?;
         d.set_item("energy_hartree", r.total_ev * EV_TO_HARTREE)?;
         d.set_item("heat_of_formation_kcal", r.heat_of_formation_kcal)?;
@@ -1499,7 +1624,7 @@ fn divide_and_conquer_forces(
     smearing_ev: f64,
     long_range_cutoff: Option<f64>,
     field: Option<Vec<f64>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let periodic_run = cell.is_some();
     attach_cell(&mut mol, cell, pbc)?;
@@ -1530,14 +1655,15 @@ fn divide_and_conquer_forces(
     let scale = ANGSTROM_TO_BOHR;
     let d = PyDict::new(py);
     if periodic_run {
-        let g = crate::dc::dc_periodic_gradient(
-            &mol,
-            &params,
-            &options,
-            &crate::pbc::gamma::PeriodicOptions::default(),
-            &dc,
-        )
-        .map_err(to_py_err)?;
+        let g = run(py, || {
+            crate::dc::dc_periodic_gradient(
+                &mol,
+                &params,
+                &options,
+                &crate::pbc::gamma::PeriodicOptions::default(),
+                &dc,
+            )
+        })?;
         let forces: Vec<Vec<f64>> = g
             .gradient
             .iter()
@@ -1552,11 +1678,11 @@ fn divide_and_conquer_forces(
         d.set_item("gamma_margin_bohr", g.scf.gamma_margin)?;
         d.set_item("n_subsystems", g.scf.n_subsystems)?;
         match g.stress {
-            Some(s) => d.set_item("stress_ev_per_angstrom3", voigt_ev_per_angstrom3(&s))?,
+            Some(s) => d.set_item("stress_ev_per_angstrom3", voigt_ev_per_angstrom3(&s, &mol))?,
             None => d.set_item("stress_ev_per_angstrom3", None::<Vec<f64>>)?,
         }
     } else {
-        let g = crate::dc::dc_gradient(&mol, &params, &options, &dc).map_err(to_py_err)?;
+        let g = run(py, || crate::dc::dc_gradient(&mol, &params, &options, &dc))?;
         let forces: Vec<Vec<f64>> = g
             .gradient
             .iter()
@@ -1604,7 +1730,7 @@ fn berry_polarization(
     multiplicity: usize,
     reference: &str,
     method: &str,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
@@ -1619,8 +1745,9 @@ fn berry_polarization(
         }
         None => crate::KpointOptions::mesh([1, 1, 1]),
     };
-    let p = crate::pbc::berry::berry_polarization(&mol, &params, &opts, &periodic, &kopt, strings)
-        .map_err(to_py_err)?;
+    let p = run(py, || {
+        crate::pbc::berry::berry_polarization(&mol, &params, &opts, &periodic, &kopt, strings)
+    })?;
 
     let vector = |v: crate::Vec3| vec![v.x, v.y, v.z];
     let d = PyDict::new(py);
@@ -1663,7 +1790,7 @@ fn phonon_bands(
     reference: &str,
     method: &str,
     enforce_asr: bool,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     if supercell.len() != 3 {
@@ -1689,14 +1816,15 @@ fn phonon_bands(
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
     let opts = options(charge, multiplicity, parse_reference(reference)?, method)?;
     let periodic = crate::pbc::gamma::PeriodicOptions::default();
-    let mut constants = crate::ForceConstants::from_supercell(
-        &mol,
-        &params,
-        &opts,
-        &periodic,
-        [supercell[0], supercell[1], supercell[2]],
-    )
-    .map_err(to_py_err)?;
+    let mut constants = run(py, || {
+        crate::ForceConstants::from_supercell(
+            &mol,
+            &params,
+            &opts,
+            &periodic,
+            [supercell[0], supercell[1], supercell[2]],
+        )
+    })?;
     // Reported before it can be imposed: it is what the truncation threw away, and flattening it
     // unseen would hide force constants that are simply wrong.
     let residual = constants.acoustic_sum_rule_residual();
@@ -1752,7 +1880,7 @@ fn finite_field(
     tol: f64,
     max_iter: usize,
     mixing: f64,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     if field.len() != 3 {
@@ -1771,16 +1899,17 @@ fn finite_field(
         max_iter,
         mixing,
     };
-    let result = crate::pbc::finite_field::run_finite_field(
-        &mol,
-        &params,
-        &opts,
-        &periodic,
-        [kpts[0], kpts[1], kpts[2]],
-        crate::Vec3::new(field[0], field[1], field[2]),
-        &ff,
-    )
-    .map_err(to_py_err)?;
+    let result = run(py, || {
+        crate::pbc::finite_field::run_finite_field(
+            &mol,
+            &params,
+            &opts,
+            &periodic,
+            [kpts[0], kpts[1], kpts[2]],
+            crate::Vec3::new(field[0], field[1], field[2]),
+            &ff,
+        )
+    })?;
 
     let vector = |v: crate::Vec3| vec![v.x, v.y, v.z];
     let d = PyDict::new(py);
@@ -1835,7 +1964,7 @@ fn born_charges(
     method: &str,
     enforce: bool,
     cphf_max_iter: Option<usize>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
@@ -1844,8 +1973,9 @@ fn born_charges(
         cphf_max_iter,
     )?;
     let periodic = crate::pbc::gamma::PeriodicOptions::default();
-    let mut born =
-        crate::pbc::born::born_charges(&mol, &params, &opts, &periodic).map_err(to_py_err)?;
+    let mut born = run(py, || {
+        crate::pbc::born::born_charges(&mol, &params, &opts, &periodic)
+    })?;
     let residual = crate::pbc::born::born_charge_sum_rule_residual(&born);
     if enforce {
         crate::pbc::born::enforce_born_sum_rule(&mut born);
@@ -1874,7 +2004,7 @@ fn gamma_margin(mol: &Molecule, periodic: &crate::pbc::gamma::PeriodicOptions) -
             cell.periodic_widths()
                 .into_iter()
                 .fold(f64::INFINITY, |narrowest, (_, width)| narrowest.min(width))
-                - periodic.short_range_cutoff
+                - crate::pbc::gamma::RESOLVED_BY_GAMMA
         })
         .unwrap_or(f64::NAN)
 }
@@ -1910,7 +2040,7 @@ fn dielectric(
     method: &str,
     include_ionic: bool,
     cphf_max_iter: Option<usize>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
@@ -1919,8 +2049,9 @@ fn dielectric(
         cphf_max_iter,
     )?;
     let periodic = crate::pbc::gamma::PeriodicOptions::default();
-    let alpha = crate::pbc::dielectric::polarizability(&mol, &params, &opts, &periodic)
-        .map_err(to_py_err)?;
+    let alpha = run(py, || {
+        crate::pbc::dielectric::polarizability(&mol, &params, &opts, &periodic)
+    })?;
     let rows = |m: [[f64; 3]; 3]| -> Vec<Vec<f64>> { m.iter().map(|r| r.to_vec()).collect() };
 
     let d = PyDict::new(py);
@@ -1937,8 +2068,9 @@ fn dielectric(
     // The static tensor is asked for, so a low-dimensional cell is an error here rather than a
     // `None` -- unlike `epsilon` above, which the caller got by asking for the pair.
     if include_ionic {
-        let s = crate::pbc::dielectric::static_dielectric_tensor(&mol, &params, &opts, &periodic)
-            .map_err(to_py_err)?;
+        let s = run(py, || {
+            crate::pbc::dielectric::static_dielectric_tensor(&mol, &params, &opts, &periodic)
+        })?;
         d.set_item("epsilon_static", rows(s.epsilon))?;
         d.set_item("epsilon_electronic", rows(s.electronic))?;
         d.set_item("epsilon_ionic", rows(s.ionic))?;
@@ -1968,7 +2100,7 @@ fn ir_spectrum(
     method: &str,
     field: Option<Vec<f64>>,
     cphf_max_iter: Option<usize>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
     let opts = with_cphf_cap(
@@ -1981,7 +2113,7 @@ fn ir_spectrum(
         )?,
         cphf_max_iter,
     )?;
-    let s = crate::ir::ir_spectrum(&mol, &params, &opts, 1.0e-3).map_err(to_py_err)?;
+    let s = run(py, || crate::ir::ir_spectrum(&mol, &params, &opts, 1.0e-3))?;
 
     // The tensor is in elementary charges, which is the same number whether the length is Bohr
     // or Angstrom — a dipole derivative is a charge. Reported as e/Angstrom for the unit a
@@ -2026,7 +2158,7 @@ fn dipole(
     method: &str,
     field: Option<Vec<f64>>,
     operator: bool,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
     let opts = options_with_field(
@@ -2036,10 +2168,12 @@ fn dipole(
         method,
         field,
     )?;
-    let scf = run_pm3(&mol, &params, &opts).map_err(to_py_err)?;
+    let scf = run(py, || run_pm3(&mol, &params, &opts))?;
     let basis = crate::basis::Basis::build(&mol, &params).map_err(to_py_err)?;
     let com = crate::dipole::centre_of_mass(&mol, &params).map_err(to_py_err)?;
-    let tensor = crate::ir::dipole_derivatives_at(&mol, &params, &opts, &scf).map_err(to_py_err)?;
+    let tensor = run(py, || {
+        crate::ir::dipole_derivatives_at(&mol, &params, &opts, &scf)
+    })?;
 
     let d = PyDict::new(py);
     d.set_item(
@@ -2112,7 +2246,7 @@ fn dynamical_matrix(
     method: &str,
     rigid_ion: bool,
     smearing_ev: f64,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     attach_cell(&mut mol, Some(cell), pbc)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
@@ -2131,18 +2265,25 @@ fn dynamical_matrix(
                  nothing; leave kpts unset",
             ));
         }
-        crate::pbc::dfpt::rigid_ion_dynamical_matrix(&mol, &params, &opts, &periodic, q_frac)
+        run(py, || {
+            crate::pbc::dfpt::rigid_ion_dynamical_matrix(&mol, &params, &opts, &periodic, q_frac)
+        })?
     } else if kpts.is_some() {
         let kopt = crate::pbc::kscf::KpointOptions {
             spec: parse_kpoints(kpts)?,
             smearing_ev,
             ..Default::default()
         };
-        crate::pbc::dfpt::dynamical_matrix_on_mesh(&mol, &params, &opts, &periodic, &kopt, q_frac)
+        run(py, || {
+            crate::pbc::dfpt::dynamical_matrix_on_mesh(
+                &mol, &params, &opts, &periodic, &kopt, q_frac,
+            )
+        })?
     } else {
-        crate::pbc::dfpt::dynamical_matrix(&mol, &params, &opts, &periodic, q_frac)
-    }
-    .map_err(to_py_err)?;
+        run(py, || {
+            crate::pbc::dfpt::dynamical_matrix(&mol, &params, &opts, &periodic, q_frac)
+        })?
+    };
 
     let n = result.matrix.rows;
     let real: Vec<Vec<f64>> = (0..n)
@@ -2176,6 +2317,7 @@ fn dynamical_matrix(
                     method="pm3", field=None, basis="gto"))]
 #[allow(clippy::too_many_arguments)]
 fn molden(
+    py: Python<'_>,
     numbers: Vec<u8>,
     positions: Vec<Vec<f64>>,
     charge: f64,
@@ -2197,18 +2339,14 @@ fn molden(
     };
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm3Parameters::standard().map_err(to_py_err)?;
-    let result = run_pm3(
-        &mol,
-        &params,
-        &options_with_field(
-            charge,
-            multiplicity,
-            parse_reference(reference)?,
-            method,
-            field,
-        )?,
-    )
-    .map_err(to_py_err)?;
+    let run_options = options_with_field(
+        charge,
+        multiplicity,
+        parse_reference(reference)?,
+        method,
+        field,
+    )?;
+    let result = run(py, || run_pm3(&mol, &params, &run_options))?;
     crate::molden::molden_string_with(&mol, &params, &result, form).map_err(to_py_err)
 }
 
@@ -2218,12 +2356,13 @@ fn molden(
 /// puts the identical interface on the path rather than a Python reimplementation that would
 /// drift from it. `argv[0]` is the program name and is skipped, matching `sys.argv`.
 #[pyfunction]
-fn cli_main(argv: Vec<String>) -> i32 {
-    crate::cli::main_with_args(&argv)
+fn cli_main(py: Python<'_>, argv: Vec<String>) -> PyResult<i32> {
+    run(py, || Ok(crate::cli::main_with_args(&argv)))
 }
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    HOME.get_or_init(std::process::id);
     m.add_function(wrap_pyfunction!(single_point, m)?)?;
     m.add_function(wrap_pyfunction!(gradient, m)?)?;
     m.add_function(wrap_pyfunction!(forces, m)?)?;

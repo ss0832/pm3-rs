@@ -60,9 +60,6 @@ const MULTIPLIER_WH_O: f64 = 0.91;
 const MULTIPLIER_NH4: f64 = 2.539_063_393_162_7;
 const MULTIPLIER_COO: f64 = 0.886_102_644_137_03;
 
-/// Donor–hydrogen covalent-bond cutoff (Å) used to select H-bond triples
-/// (MOPAC `all_h_bonds`, `RAH = 1.15` for D3H4/D3H4X).
-const RAH: f64 = 1.15;
 /// Donor–acceptor cutoff (Å); `e_radial` has its minimum at 5.5 Å.
 const CUTOFF_DA: f64 = 5.5;
 
@@ -79,7 +76,7 @@ const COVALENT_RADII: [f64; 118] = [
 ];
 
 #[inline]
-fn covalent_radius(z: u8) -> f64 {
+pub(crate) fn covalent_radius(z: u8) -> f64 {
     COVALENT_RADII
         .get((z as usize).wrapping_sub(1))
         .copied()
@@ -303,16 +300,13 @@ pub fn h4_energy_cluster_g<S: Scalar>(numbers: &[u8], pos: &[[S; 3]], n_cell: us
                 if angle.val() >= PI / 2.0 {
                     continue; // ∠D-H-A ≤ 90°: not a hydrogen bond
                 }
-                // Donor is the O/N nearer the bridging hydrogen; the donor–H bond must be
-                // covalent (< 1.15 Å) for the triple to count.
+                // Donor is the O/N nearer the bridging hydrogen. Past 1.15 Å of donor–H distance
+                // the term fades, to zero where the proton is halfway and the roles change.
                 let (donor, acceptor, rdh, rah) = if rih.val() < rjh.val() {
                     (i, j, rih * a, rjh * a)
                 } else {
                     (j, i, rjh * a, rih * a)
                 };
-                if rdh.val() >= RAH {
-                    continue;
-                }
                 let ep = e_para(numbers[donor], numbers[acceptor]);
                 if ep == 0.0 {
                     continue;

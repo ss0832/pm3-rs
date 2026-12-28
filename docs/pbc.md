@@ -59,43 +59,49 @@ One k-point cannot resolve the density matrix by image. Bloch theory gives
 P(0, T) = Σ_k w_k e^{−ik·T} P(k)
 ```
 
-and with `k = Γ` the only term available, `P(0, T) = P(Γ)` for *every* `T`.
+and with `k = Γ` the only term available, `P(0, T) = P(Γ)` for *every* `T`. A
+mesh of `N₁×N₂×N₃` points has the same trouble one supercell further out.
 
 This costs nothing in the Coulomb terms, which depend on the on-site density
-and are lattice summed properly. It is fatal in the exchange, whose true weight
-`P(0, T)` decays exponentially with `|T|` while the substitute `P(Γ)` does not
-decay at all.
+and are lattice summed properly. The exchange depends on `P(0, T)` itself. So
+each pair of atoms has its exchange with **one** image, the nearest one in the
+supercell that the mesh stands for, and images that are equally near (within
+1 Bohr, with a smooth weight, so that forces and stress stay derivatives of the
+energy) share it. Without that rule every image inside the cutoff would be
+charged with the density of the nearest one, which bound water in a 5 Å cell by
+an extra 157 eV.
 
-The condition is sharp, purely geometric, and has nothing to do with
-convergence:
+That image keeps its exchange however far away it is, as in a molecule: in a
+conjugated chain the density between two atoms reaches over tens of Bohr.
 
-> **Every periodic width must exceed `PeriodicOptions::short_range_cutoff`**
-> (14 Bohr by default).
+What is left is an ordinary sampling error: it is small for a molecular crystal
+and shrinks with the mesh or the supercell. `PeriodicResult::gamma_margin`
+reports the narrowest periodic width minus 14 Bohr, over which the density
+between closed-shell molecules has decayed. Water in a cubic cell, Γ alone
+against a converged mesh:
 
-`PeriodicResult::gamma_margin` reports the narrowest periodic width minus that
-cutoff. Positive is fine; negative is not. Measured on a cubic lattice of water,
-comparing one cell against a `2×2×2` supercell of the same crystal:
-
-| Cell edge | `gamma_margin` | Supercell disagreement |
+| Cell edge | `gamma_margin` | Γ minus mesh |
 |---|---|---|
-| 22 Bohr | +8 | `< 1e-8` eV |
-| 18 Bohr | +4 | `5.7e-11` eV |
-| 16 Bohr | +2 | `1.4e-4` eV |
-| 14 Bohr | 0 | **`3.9e1` eV** |
+| 22 Bohr | +8 | `−7e-8` eV |
+| 18 Bohr | +4 | `−2e-4` eV |
+| 16 Bohr | +2 | `−1e-3` eV |
+| 14 Bohr | 0 | `−0.005` eV |
+| 12 Bohr | −2 | `−0.03` eV |
+| 10 Bohr | −4 | `−0.14` eV |
+| 8 Bohr | −6 | `−0.8` eV |
+| 6.5 Bohr | −7.5 | `−3.1` eV |
 
-Nothing in the SCF reacts to a violation. At 14 Bohr it converges cleanly, in
-the usual number of iterations, to an answer that is wrong by 38 eV per cell.
-
-This is not a defect peculiar to NDDO — it is the ordinary reason a Γ-only
-calculation needs a supercell. A crystal whose bonding runs through its images
-(graphene, a metal, a chain) has a permanently negative margin and genuinely
-requires a k-mesh rather than a bigger cell.
+Nothing in the SCF reacts to a coarse sampling, so with a negative margin
+compare against a finer mesh. A crystal whose bonding runs through its images
+(graphene, a metal, a chain) has a permanently negative margin and needs a mesh
+rather than a bigger cell.
 
 ## k-points
 
-`run_kpoints` samples the Brillouin zone instead of taking only Γ, which lifts
-the restriction above: with more than one `k`, `P(0, T)` can decay with `T`, so
-the cell no longer has to be wider than the exchange range.
+`run_kpoints` samples the Brillouin zone instead of taking only Γ: with more
+than one `k`, `P(0, T)` can decay with `T`, so the cell no longer has to be
+wider than the exchange range. Compare two meshes to see whether one is fine
+enough.
 
 ```rust
 use pm3_rs::pbc::kscf::{run_kpoints, KpointOptions};
@@ -189,7 +195,7 @@ and higher configurations need no switch: their difference already decays as
 `1/r⁴` and converges absolutely.
 
 Exchange is treated differently and deliberately: it uses the **full** NDDO
-integral inside a cutoff and gets no lattice sum. Subtracting the point-charge
+integral, with the nearest image only (see above), and gets no lattice sum. Subtracting the point-charge
 model from the integral table would remove it from the exchange as well, while
 the Ewald sum only puts the Coulomb part back — for H₂ that showed up as a
 9.73 eV error, exactly half the point-charge pair energy.
@@ -407,17 +413,18 @@ Validated by folding: a doubled cell's Γ-point force constants hold the
 primitive cell's `D(0)` and `D(zone boundary)` between them, compared as
 eigenvalue *sets* so the comparison does not depend on atom ordering.
 
-**The response runs on the microscopic kernel.** The `G = 0` member of the
-phased reciprocal sum — the macroscopic field, `4π/(Ωq²)` — is excluded from the
-coupled-perturbed solve and restored analytically by `pbc::lo_to`. That is the
-standard decomposition, and here it is also a bug fix: keeping it inside a
-self-consistent response makes the bare perturbation `O(1/q)` per atom and the
-induced density `O(1/q)` in reply, so their contraction is `O(1/q²)` — and the
-`Σ_a Q_a = 0` that saves the fixed-charge sum cannot save a product. Through
-0.2.1 the acoustic sum rule of `D(q)` grew as `1/q²` in a polar cell (3.69 at
-`q = 0.1`, 220 at `q = 0.0125`), putting water's lowest frequency at −4705 cm⁻¹
-by `q = 0.01`. It now falls with `q`, as the rigid-ion half always did. No test
-saw it because every wavevector they use is moderate or commensurate.
+**The response carries the macroscopic field.** At `q ≠ 0` the `G = 0` member of
+the phased reciprocal sum, `4π/(Ωq²)`, is an ordinary finite term, and the
+coupled-perturbed solve keeps it. So `D(q)` at a finite `q` is the whole answer
+(a longitudinal mode has its field in it) and folds onto a supercell for polar
+crystals too, and nothing may be added to it. At `q = 0` exactly the term is
+absent, which is the transverse limit; `pbc::lo_to` adds the longitudinal part
+for a direction. The small-`q` limit of the direct calculation and that term
+agree: 603.80 against 603.82 cm⁻¹ for water in an 8.5 Å cell.
+
+A displacement moves an atom's own images as well, each with its phase, so the
+pairs of an atom with its images belong to the perturbation at `q ≠ 0`. Up to
+0.2.5 they were left out, which was worth 168 cm⁻¹ in MgO.
 
 The **rigid-ion** matrix keeps the macroscopic member, and correctly: there is no
 response there to amplify it, and charge neutrality gives the fixed-charge sum a
@@ -446,8 +453,7 @@ exchange handed a total density where it wanted a spin one.
 
 The response samples whatever k-mesh it is handed
 (`dynamical_matrix_on_mesh`), pairing each point with `q`; handed none it samples
-`Γ` alone, which is the sampling a `Γ` ground state supports and carries the same
-`gamma_margin` condition. The mesh it runs is the **unreduced** one even where the
+`Γ` alone, with the sampling error described under "When Γ alone is enough". The mesh it runs is the **unreduced** one even where the
 SCF reduced it by time reversal — TR maps the coupled pair `(k, k+q)` onto a pair
 at `−q`, so the irreducible sum with doubled weights is a different number
 wherever `q ≠ −q`.
@@ -461,46 +467,6 @@ each image's displacement scaled by its own `e^{iq·T}`, validated by folding a
 hydrogen-bonded chain onto its own doubled cell. The Γ-point analytic Hessian
 reaches 1D and 2D the same way, its Ewald block being the phased sum at `q = 0`.
 
-## A meshed `D(q)` was wrong at `q = 0`, and is fixed in 0.2.4
-
-Through 0.2.3, `dynamical_matrix_on_mesh` / `phonons(..., kpts=...)` / `--kpts`
-with `--q` returned a badly wrong answer at `q = 0`. Measured on rocksalt NaCl at
-its experimental lattice constant, `3×3×3` mesh, in eV/Å²:
-
-| | `D_xx` | `D_yy` | `D_zz` |
-|---|---:|---:|---:|
-| central difference of the analytic forces | +2.16 | +2.16 | +2.16 |
-| `dynamical_matrix_on_mesh`, 0.2.3 | **−4.61** | **−1.28** | **−1.28** |
-| `dynamical_matrix_on_mesh`, 0.2.4 | +2.16 | +2.16 | +2.16 |
-
-Three things had been wrong at once — the magnitude, the isotropy a cubic crystal
-must have, and the *sign*, which reported an imaginary optical mode for a
-structure that is a minimum.
-
-**The cause was one substitution made in two places.** `P(T) = P(0)` — one density
-matrix serving every lattice image — *is* Γ sampling: a single k-point cannot tell
-images apart, so it holds there by construction. On a mesh it is false, because
-`P(0)` becomes the Brillouin-zone average while `P(T)` decays with `T`.
-
-- `phased_skeleton` passed one density matrix to `pair_block` for every image. The
-  skeleton is the larger half of `D(q)`, so a meshed run built its dominant term
-  from the wrong density.
-- `bare_blocks` read `exchange_scale · P^σ(0)` for the exchange part of each bare
-  perturbation, where the response needs `P^σ(T)`. `SpinChannel::p_images` already
-  carried the right thing under both samplings; nothing was reading it.
-
-Both now read the per-image density. Γ sampling is unchanged, bit for bit: at Γ
-the two expressions are the same number.
-
-The clue that identified it had been recorded for a release and not used — the
-error converged smoothly with mesh size, 0% at `1³` rising to 77% at `7³`. Zero at
-`1³` is the tell: a `1×1×1` mesh *is* Γ, where the substitution is exactly true.
-
-`tests/pbc_cubic_identities.rs` holds both identities on a mesh, and
-`pbc::dfpt::tests::the_meshed_skeleton_is_where_the_cubic_symmetry_breaks` runs
-the skeleton without the response under both samplings — a separation no public
-entry point offers, and what made the second occurrence findable.
-
 ## Response properties
 
 Everything in this section is a contraction of the same first-order density the
@@ -508,9 +474,8 @@ dynamical matrix already solves for, so none of it costs a new kind of
 calculation — only a different thing read off the answer.
 
 All of them are Γ-point paths, and all of them are only as good as the ground
-state underneath. **Check the `gamma_margin_bohr` they return.** Below zero, one
-k-point cannot represent the cell and the SCF converges cleanly to a
-well-defined wrong answer; the response inherits that with no other symptom.
+state underneath. **Check the `gamma_margin_bohr` they return.** Below zero the
+sampling error of the ground state is in the response too.
 
 ### Born effective charges
 
@@ -524,6 +489,18 @@ comes back beside them: translating the crystal produces no dipole, so
 the calculation approximated. It is reported rather than imposed — pass
 `enforce=True`, or call `enforce_born_sum_rule`, to flatten it once you have
 looked at it.
+
+These charges and the dielectric tensor need the position between occupied and
+empty bands. The coordinates of an atom are not a property of a crystal, since
+the same atom may be written into any cell, so it is taken from the distances
+`R_b + T − R_a` between atoms that share a density: `⟨v|r|o⟩ = ⟨v|[r, F]|o⟩ /
+(ε_o − ε_v)`. The result does not depend on how the atoms are wrapped into the
+cell, and for a molecule in a large cell it is the molecular one.
+
+Where a cell is so narrow that Γ cannot tell two images of one bond apart and
+they are at slightly different distances, Born charges are refused. Phonons at
+`q = 0` are then computed from differences of the analytic forces, and at other
+wavevectors refused with a hint at a denser mesh or a supercell.
 
 ### Dielectric tensors
 
@@ -553,8 +530,12 @@ pm3_rs.phonons(numbers, positions, cell, q=[0, 0, 0], lo_to_direction=[1, 0, 0])
 
 Adds `(4π/Ω)(q̂·Z*)(q̂·Z*)/(q̂·ε∞·q̂)` to the dynamical matrix, which is what
 lifts the longitudinal branch above the transverse one in a polar crystal. 3D
-only, and it needs a direction because the limit is direction-dependent —
-`q = 0` exactly has no direction, so it is refused without one.
+only, and `q` has to be zero: the direction says how zero is approached, and at
+any other `q` the field is in `D(q)` already, so the request is refused.
+
+`Z*` and `ε∞` are Γ-point quantities of the cell. With `kpts` they would be those
+of another sampling than `D(0)`, so there the limit is taken from the direct
+calculation at two small wavevectors along the direction instead.
 
 The coefficient here was not copied from anywhere. This crate has the full
 `D(q)` at arbitrary `q`, so the closed form can be checked against the `q → 0`
@@ -564,7 +545,7 @@ limit of the rigid-ion matrix, which keeps the macroscopic term: the ratio goes
 ### Supercell force constants
 
 ```bash
-pm3_rs_cli phonon-bands crystal.xyz --cell 6.0 --supercell 2,2,2
+pm3-rs phonon-bands crystal.xyz --cell 6.0 --supercell 2,2,2
 ```
 
 One Hessian of the supercell gives `Φ(T)`, and Fourier interpolation gives the
@@ -627,59 +608,45 @@ It reproduces the CPHF polarizability to 1 part in 10⁴ on hydrogen, where both
 routes carry the same position operator. On a cell with `dd` they legitimately
 differ, by the term the Berry phase cannot hold.
 
-## Where this stops
+## Which solution the SCF ends in
 
-One limit found by running real crystals rather than molecules in boxes, recorded
-so it is known rather than discovered:
+A crystal can have several self-consistent solutions, and an iteration may end in
+one that is not the lowest. So a periodic calculation starts more than once, like
+a molecular one: at Γ from separate atoms and from densities scrambled in a fixed
+way, on a mesh from separate atoms and from the Γ ground state, and the lowest
+converged energy is the answer. Where a periodic width is below 8 Bohr, Γ alone
+says little about the crystal, and a mesh starts besides from atoms with
+electrons moved between the elements and from atoms with random bonds. No finite search is certain to find the lowest
+state of every crystal; comparing with another mesh or a supercell helps.
 
-- **An even k-mesh can fail on a cubic cell.** Rocksalt NaCl at its experimental 5.64 Å runs out
-  of SCF iterations under a `2×2×2` mesh, with or without smearing, with damping to 0.95, with
-  level shifts to 5 eV, and at a thousand iterations. Two eV of smearing does converge — to a
-  *different* solution 200 eV away.
+One kind of solution is not looked for. In PM3 a sodium atom that holds five
+electrons too many has less energy than an ordinary arrangement of `Na⁺` and
+`Cl⁻`, from about a dozen ions on. That is a hole in the parameters and not a
+state of matter. A search that meets a state in which an atom holds more than 2.2
+electrons beyond its neutral count passes over it, unless the very first start
+ends there or nothing else converges. `charges` shows such a state.
 
-  The chemical potential is what gives it away: it swings by an electronvolt every iteration. An
-  even Γ-centred mesh on a cubic cell puts every one of its points on a zone-boundary symmetry
-  point, where bands meet.
+`KpointResult::charge_swing` is the largest change of an atom's population during
+the iteration. A large one says that the density went through very different
+arrangements on its way, and comparing with another mesh is worth the time.
 
-  > **The mechanism above is now measured, and the "occupations flip" half of it is wrong.**
-  > `PM3_KSCF_TRACE=1` reports the occupation-flip count and the per-atom populations alongside
-  > the residual. On the **primitive** two-atom cell at 5.64 Å with a `2×2×2` mesh, the flip count
-  > is **zero at every iteration** — the occupations never change sides — while a full **1.1
-  > electrons** move between Na and Cl each pass and `μ` follows across twelve electronvolts. It
-  > is charge sloshing, not a Fermi level trapped in a degenerate manifold; the charge moves first
-  > and `μ` follows it. That cell also *recovers*, converging unaided to `−341.786 eV`.
-  >
-  > **And converging is not the point.** The primitive cell on a `2×2×2` mesh converges, cleanly,
-  > to a state with **−2.10 electrons of charge on the sodium**, where every mesh from `3³` to
-  > `7³` puts `+0.16` to `+0.24` there and agrees on the energy to 0.06 eV. A sodium that has
-  > gained two electrons is not a chemical result, and nothing in the energy, the residual or the
-  > `converged` flag says so. `KpointResult::charge_swing` does: the even mesh swings **1.44
-  > electrons** on its way there against the odd mesh's 0.29. **Check it, and check the charges.**
-  >
-  > **It is not a mixing problem, and three standard remedies say so.** A deeper Pulay history
-  > (8 → 24) moves diamond's residual from `3.72e-5` to `3.41e-5`; Kerker preconditioning of the
-  > atomic-charge channel makes NaCl's sloshing *worse* (1.44 → 2.56 electrons of swing); handing
-  > damping over to the accelerator, as the Γ path does, converges diamond and silicon and breaks
-  > four k-point identities. What the Kerker experiment showed instead is the actual shape of the
-  > problem: **three different mixers reach three different converged solutions on the same cell
-  > and mesh** — `−341.79`, `−366.34` and `−379.22 eV`, with `−2.10`, `−4.35` and `−4.94`
-  > electrons on the sodium — while every odd mesh agrees on `−327.45` and `+0.17`. The
-  > fixed-point map has several attractors at that sampling and the mixer picks among them. No
-  > preconditioner fixes that. Use an odd mesh, and check `charge_swing`.
-  >
-  > The conventional-cell failure `tests/crystals.rs` pins is a different system and has not been
-  > re-measured with the trace. Run it before repeating the explanation above.
-  > `examples/scf_hardening.rs` has the ladder, and a failed SCF now carries its own diagnosis in
-  > the error rather than only a residual.
+Rocksalt NaCl at its experimental 5.64 Å shows what a mesh does in a small cell
+(two atoms):
 
-  Odd meshes do not sit on those points. `3×3×3` converges in eighteen iterations, and the answer
-  is right: energies agree to 0.02 eV and charges to 0.02 electrons across `3×3×3`, `4×4×4` and
-  `5×5×5`. **If a k-point SCF will not settle on a symmetric cell, try an odd mesh before
-  anything else.** `tests/crystals.rs` pins both the failure and the remedy.
+| mesh | energy per NaCl (eV) | charge on Na |
+|---|---|---|
+| `2×2×2` | −326.350 | +0.52 |
+| `3×3×3` | −327.340 | +0.29 |
+| `4×4×4` | −327.436 | +0.20 |
+| `5×5×5` | −327.448 | +0.17 |
 
-  Worth knowing separately: PM3 puts ±0.87 electrons on the ions at 8 Å and ±1.00 at 22.56 Å, but
-  only ±0.16 compressed to 5.64 Å, while binding the cell more strongly there. That is the
-  method's statement about dense NaCl, not the sampling's.
+PM3 puts ±0.87 electrons on the ions at 8 Å and ±1.00 at 22.56 Å, but only ±0.17
+at 5.64 Å, while binding the cell more strongly there. That is the method's
+statement about dense NaCl, not the sampling's.
+
+A metal, or a crystal whose symmetric arrangements of bonds are equal in energy,
+may still fail to converge. The error then says what the iteration was doing, and
+`rescued_by` says when a retry with other settings was needed.
 
 ## Physical validation
 

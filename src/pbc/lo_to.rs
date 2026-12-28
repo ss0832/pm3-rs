@@ -22,9 +22,13 @@
 //! * a `D(q)` interpolated from truncated real-space force constants (a supercell), where the
 //!   truncation structurally removes the `1/r` tail.
 //!
-//! Do **not** add it to [`crate::pbc::dfpt::dynamical_matrix`] at finite `q`. That one sums the
-//! phased Ewald kernel over every `G + q`, so it already carries the long-range channel — and
-//! its `q → 0` limit is what this term is *checked against*, in `tests/pbc_lo_to.rs`.
+//! Do **not** add it to [`crate::pbc::dfpt::dynamical_matrix`] at finite `q`, which
+//! [`add_non_analytic`] refuses. That one sums the phased Ewald kernel over every `G + q`, in the
+//! response as well as in the bare perturbation, so it already carries the long-range channel —
+//! and its `q → 0` limit is what this term is *checked against*, in `tests/pbc_lo_to.rs`.
+//!
+//! `Z*` and `ε∞` are Γ-point quantities. A `D(0)` on a k-mesh belongs to another ground state, and
+//! [`longitudinal_limit_on_mesh`] takes the limit from the direct calculation there.
 //!
 //! That check is the reason the prefactor here can be stated rather than hoped for. A
 //! Fourier-interpolating implementation has no independent handle on the coefficient: the only
@@ -146,6 +150,13 @@ pub fn add_non_analytic(
     born: &[[[f64; 3]; 3]],
     epsilon: [[f64; 3]; 3],
 ) -> Result<()> {
+    if matrix.q_frac.iter().any(|q| (q - q.round()).abs() > 1.0e-9) {
+        return Err(Pm3Error::InvalidInput(format!(
+            "the non-analytic term belongs to the limit q -> 0, and this matrix is the one at \
+             ({}, {}, {}), which has the long-range field in it already",
+            matrix.q_frac[0], matrix.q_frac[1], matrix.q_frac[2]
+        )));
+    }
     let term = non_analytic_term(molecule, direction, born, epsilon)?;
     let ndof = matrix.matrix.rows;
     if term.rows != ndof {
@@ -160,4 +171,41 @@ pub fn add_non_analytic(
         }
     }
     Ok(())
+}
+
+/// `D(q → 0)` along the Cartesian `direction` for a ground state sampled on a mesh.
+///
+/// Born charges and `ε∞` come from the Γ point alone, which is no use for a small cell. The matrix
+/// at a wavevector carries the long-range field itself, so this takes one close to zero; what it
+/// is away from the limit goes as `q²`, a few hundredths of cm⁻¹ here.
+pub fn longitudinal_limit_on_mesh(
+    molecule: &Molecule,
+    params: &crate::params::Pm3Parameters,
+    options: &crate::scf::Pm3Options,
+    periodic: &crate::pbc::gamma::PeriodicOptions,
+    kopt: &crate::pbc::kscf::KpointOptions,
+    direction: Vec3,
+) -> Result<crate::pbc::dfpt::DynamicalMatrix> {
+    const NEAR_ZERO: f64 = 5.0e-4;
+    let cell = molecule.cell.filter(|c| c.n_periodic() == 3);
+    let cell = cell.ok_or_else(|| {
+        Pm3Error::InvalidInput(
+            "the longitudinal limit is that of a cell periodic in three dimensions".to_string(),
+        )
+    })?;
+    let turns = [0, 1, 2].map(|i| direction.dot(cell.vector(i)));
+    let largest = turns.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    if !largest.is_finite() || largest < 1.0e-12 {
+        return Err(Pm3Error::InvalidInput(
+            "the direction of the limit must not be the zero vector".to_string(),
+        ));
+    }
+    let q = turns.map(|t| NEAR_ZERO * t / largest);
+    let mut out =
+        crate::pbc::dfpt::dynamical_matrix_on_mesh(molecule, params, options, periodic, kopt, q)?;
+    for value in out.matrix.as_mut_slice() {
+        value.im = 0.0;
+    }
+    out.q_frac = [0.0; 3];
+    Ok(out)
 }

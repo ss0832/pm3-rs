@@ -286,70 +286,25 @@ fn a_rescue_names_the_rung_it_used() {
     }
 }
 
-/// **A converged answer is not a correct one, and the result says how it got there.**
-///
-/// Rocksalt NaCl on a `2×2×2` mesh is the case that makes this concrete. It converges — no error,
-/// `converged: true` — to a self-consistent state with about **−4.9 electrons on the sodium**,
-/// where every odd mesh puts `+0.17` there. A sodium that has gained five electrons is not a
-/// chemical statement, it is a sampling failure that happens to be self-consistent, and nothing
-/// in the energy or the residual says so.
-///
-/// What does say so is `charge_swing`: the density moved by more than an electron on the way,
-/// which a well-behaved SCF does not do. That is the observable this test pins, because it is the
-/// one a caller can act on without knowing the answer in advance.
+/// An even mesh on rocksalt NaCl used to end in a state with two to five electrons too many on the
+/// sodium atom. It is a self-consistent solution, and lower in energy, but not one of matter.
 #[test]
-fn an_inadequate_mesh_converges_to_a_state_its_charge_swing_gives_away() {
+fn a_coarse_mesh_keeps_sodium_a_cation() {
     let params = Pm3Parameters::standard().unwrap();
-    let options = Pm3Options::default();
-    let periodic = PeriodicOptions::default();
     let nacl = fcc([11, 17], 5.64, [5.64 / 2.0, 0.0, 0.0]);
-
-    let bad = run_kpoints(
-        &nacl,
-        &params,
-        &options,
-        &periodic,
-        &KpointOptions::mesh([2, 2, 2]),
-    )
-    .expect("the even mesh does converge — that is the problem");
-    let good = run_kpoints(
-        &nacl,
-        &params,
-        &options,
-        &periodic,
-        &KpointOptions::mesh([5, 5, 5]),
-    )
-    .expect("an odd mesh converges");
-
-    assert!(bad.converged && good.converged);
-    // The two disagree by tens of eV, and the even one is the nonsense.
-    assert!(
-        (bad.total_ev - good.total_ev).abs() > 10.0,
-        "this test's premise is that the even mesh finds another state; it no longer does"
-    );
-    assert!(
-        bad.charges[0] < -1.0,
-        "the even mesh should put an impossible charge on sodium, got {}",
-        bad.charges[0]
-    );
-    assert!(
-        good.charges[0] > 0.0,
-        "an odd mesh should make sodium a cation, got {}",
-        good.charges[0]
-    );
-
-    // And the tell: the bad run sloshed on its way there, the good one did not.
-    assert!(
-        bad.charge_swing > 0.5,
-        "the even mesh sloshed by {} electrons, which should be reported",
-        bad.charge_swing
-    );
-    assert!(
-        good.charge_swing < bad.charge_swing,
-        "the odd mesh swung {} against the even mesh's {}",
-        good.charge_swing,
-        bad.charge_swing
-    );
+    let [coarse, fine] = [2, 5].map(|n| {
+        let result = run_kpoints(
+            &nacl,
+            &params,
+            &Pm3Options::default(),
+            &PeriodicOptions::default(),
+            &KpointOptions::mesh([n; 3]),
+        )
+        .unwrap();
+        assert!(result.converged && result.charges[0] > 0.0);
+        result.total_ev
+    });
+    assert!((coarse - fine).abs() < 2.0, "{coarse} {fine}");
 }
 
 /// A system that converges unaided reports no rescue, and is not slowed by the machinery.

@@ -88,63 +88,43 @@ pub(crate) fn capped_bond_energy_correction_sparse(
     h_core: &crate::dc::pattern::SparseMatrix,
 ) -> f64 {
     let mut sum = 0.0;
-    for i in 0..molecule.atoms.len() {
-        let il = basis.atom_offset[i];
-        let iu = il + basis.atom_norb[i];
-        if molecule.atoms[i].z == 102 {
-            if iu == 0 {
-                continue;
-            }
-            let last = iu - 1;
-            for k in 0..last {
-                sum += density.get(pattern, last, k) * h_core.get(pattern, last, k);
-            }
-        } else {
-            for j in 0..=i {
-                if molecule.atoms[j].z != 102 {
-                    continue;
-                }
-                let capped_s = basis.atom_offset[j];
-                for k in il..iu {
-                    sum += density.get(pattern, k, capped_s) * h_core.get(pattern, k, capped_s);
-                }
+    for (i, capped) in molecule.atoms.iter().enumerate() {
+        if capped.z != 102 {
+            continue;
+        }
+        let s = basis.atom_offset[i];
+        for k in 0..basis.nao {
+            if !(s..s + basis.atom_norb[i]).contains(&k) {
+                sum += density.get(pattern, k, s) * h_core.get(pattern, k, s);
             }
         }
     }
     -2.0 * sum
 }
 
+/// Takes the bond energy of MOPAC's capped-bond atom `Cb` out of the total again.
+///
+/// Its s orbital has a resonance integral of −9 999 999 eV, which holds two electrons in the bond and
+/// has no place in an energy. MOPAC (`capcor.F90`) finds that orbital only if `Cb` comes before the atom
+/// it caps; in the other order it takes out the terms of a p orbital and leaves 10⁸ kcal/mol in the
+/// heat of formation. Here it is always the s orbital, whatever the order and the orientation.
+///
+/// The energy without this term is not stationary in the density, so it has no Hellmann–Feynman force.
 pub(crate) fn capped_bond_energy_correction(
     molecule: &Molecule,
     basis: &Basis,
     density: &Matrix,
     h_core: &Matrix,
 ) -> f64 {
-    // This intentionally follows MOPAC `capcor.F90` index-for-index.  Its
-    // historical Cb convention selects the last AO row when Cb is the current
-    // atom, but the first Cb AO column when Cb precedes the current atom.  The
-    // resulting atom-order dependence is part of MOPAC's special-atom oracle.
     let mut sum = 0.0;
-    for i in 0..molecule.atoms.len() {
-        let il = basis.atom_offset[i];
-        let iu = il + basis.atom_norb[i];
-        if molecule.atoms[i].z == 102 {
-            if iu == 0 {
-                continue;
-            }
-            let last = iu - 1;
-            for k in 0..last {
-                sum += density[(last, k)] * h_core[(last, k)];
-            }
-        } else {
-            for j in 0..=i {
-                if molecule.atoms[j].z != 102 {
-                    continue;
-                }
-                let capped_s = basis.atom_offset[j];
-                for k in il..iu {
-                    sum += density[(k, capped_s)] * h_core[(k, capped_s)];
-                }
+    for (i, capped) in molecule.atoms.iter().enumerate() {
+        if capped.z != 102 {
+            continue;
+        }
+        let s = basis.atom_offset[i];
+        for k in 0..basis.nao {
+            if !(s..s + basis.atom_norb[i]).contains(&k) {
+                sum += density[(k, s)] * h_core[(k, s)];
             }
         }
     }

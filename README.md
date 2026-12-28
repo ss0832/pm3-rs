@@ -4,6 +4,9 @@
 (Stewart 1989), with the PM3 Hamiltonian, the MOPAC v23.2.5 PM3 parameter
 tables, and the PM3 core-core repulsion — for molecules and for periodic solids.
 
+**Feature-complete.** pm3-rs is feature-complete as of 1.0.0. No further features
+will be added.
+
 The project provides:
 
 - RHF and UHF single points, heats of formation, Mulliken charges, and dipoles
@@ -37,7 +40,7 @@ The project provides:
   optional linear-scaling near field
   ([`docs/divide-and-conquer.md`](docs/divide-and-conquer.md))
 - Rust library plus the `pm3-rs-python` native and ASE Python package, and one
-  `pm3-rs` command that `pip install` and `cargo install` both put on your path
+  `pm3-rs` command
 
 Linear algebra uses `faer`; no external BLAS/LAPACK installation is required.
 
@@ -76,11 +79,9 @@ checked against the public MOPAC 5.022mn implementation; PM3-D3H4 constants
 follow the published D3H4 parameterization. See
 `tools/oracle/PM3_VALIDATION.md`.
 
-Separately, every code block and stated guarantee in `README.md`,
-`docs/rust-api.md`, and `docs/python-api.md` is executed as a test —
-`tests/api_surface.rs` for the Rust API and `tests/test_python_api.py` for the
-Python and ASE APIs — so a documented example that stops working fails the
-build.
+The Python and ASE examples of the documents are executed by
+`tests/test_python_api.py`, and the functions that the Rust examples call by
+`tests/api_surface.rs`.
 
 ## Build and test
 
@@ -93,7 +94,7 @@ Python and ASE (needs a virtualenv with `numpy`, `ase`, `pytest`):
 
 ```sh
 maturin develop --release --features python
-python -m pytest tests/test_python.py tests/test_python_api.py
+python -m pytest tests
 ```
 
 A `pip install` puts a `pm3-rs` command on your path; a `cargo build` produces
@@ -184,13 +185,12 @@ atoms.calc.get_born_charges(atoms)    # Z*, with its sum-rule residual
 atoms.calc.get_dielectric(atoms, include_ionic=True)   # eps_inf and eps_0
 ```
 
-> **One caveat worth reading before trusting a Γ-point number.** A single
-> k-point substitutes `P(Γ)` for `P(0, T)` at *every* image, which is exact only
-> when no image lies inside the exchange range. A cell one Bohr too narrow
-> converges cleanly, in the usual number of iterations, to an answer wrong by
-> tens of eV — nothing in the SCF reacts. Every periodic result reports a
-> `gamma_margin`; it must be positive, or you need `--kpts` or a larger
-> supercell. See [`docs/pbc.md`](docs/pbc.md).
+> **Before trusting a Γ-point number.** One k-point cannot tell the images of an
+> atom apart, so each pair of atoms has its exchange with the nearest image. In a
+> wide cell that is exact. In a narrow one a sampling error is left, which
+> nothing in the SCF reports: 0.03 eV for water in a 6.4 Å cell, 0.8 eV at 4.2 Å.
+> Energies, forces, Born charges and dielectric tensors carry a `gamma_margin`; where it is negative, compare
+> with `kpts` or a larger supercell. See [`docs/pbc.md`](docs/pbc.md).
 
 ## Units
 

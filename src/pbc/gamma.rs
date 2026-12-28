@@ -63,22 +63,16 @@
 //! defining approximation of Γ-only sampling, and it is what limits this module.
 //!
 //! It costs nothing in the Coulomb terms, which depend on the on-site density and are lattice
-//! summed properly. It is fatal in the exchange, whose true weight `P(0, T)` decays exponentially
-//! with `|T|` while the substitute `P(Γ)` does not decay at all. For a cubic lattice of water at
-//! 7.4 Å the true weight between an atom and its own image is around `1e-6`; `P(Γ)` supplies the
-//! on-site population instead, and the result is **38 eV** of spurious binding per cell. Widen the
-//! cell so that no image sits inside the exchange cutoff and the error disappears completely: a
-//! `2×2×2` supercell agrees with the single cell to `5.7e-11 eV` at an 18 Bohr edge and to
-//! `1.4e-4 eV` at 16, against `3.9e1 eV` at 14.
+//! summed properly. The exchange depends on `P(0, T)` itself, whose true value decays
+//! exponentially with `|T|`, while `P(Γ)` is the sum of all of them. So each pair of atoms has its
+//! exchange with the nearest image only, and images that are equally near share it: that is
+//! `PairImage::share`. On a mesh the same holds one supercell further out. Charging every image in
+//! the cutoff with `P(Γ)` bound a cubic lattice of water at 7.4 Å by a spurious 38 eV per cell.
 //!
-//! So the condition is sharp and purely geometric — **every periodic width must exceed
-//! [`PeriodicOptions::short_range_cutoff`]**, which is what makes `P(Γ)` attributable to a single
-//! image — and [`PeriodicResult::gamma_margin`] reports it. Nothing about the SCF detects a
-//! violation: it converges cleanly to a well-defined wrong answer.
-//!
-//! This is not a defect peculiar to NDDO. It is the ordinary reason a Γ-only calculation needs a
-//! supercell, and a crystal whose bonding runs through its images — graphene, a metal, a chain —
-//! genuinely requires a k-mesh rather than a bigger cell.
+//! What is left is a sampling error, which is small when every periodic width exceeds
+//! [`RESOLVED_BY_GAMMA`]. [`PeriodicResult::gamma_margin`] reports the difference. Nothing
+//! about the SCF detects a coarse sampling; a finer mesh shows it. A crystal whose bonding runs
+//! through its images (graphene, a metal, a chain) needs a mesh rather than a bigger cell.
 //!
 //! # Where the electrostatics comes from
 //!
@@ -101,14 +95,14 @@ use crate::constants::{EV_TO_KCAL, PM3_EV};
 use crate::corrections::periodic::{periodic_correction_energy, CorrectionCutoffs};
 use crate::error::{Pm3Error, Result};
 use crate::integrals::pack;
-use crate::linalg::{symmetric_eigen, Matrix};
+use crate::linalg::Matrix;
 use crate::math::Vec3;
 use crate::neighbor::NeighborList;
 use crate::params::{Pm3Element, Pm3Parameters};
 use crate::pbc::ewald::{ChargeSite, EwaldOutput, EwaldParams};
 use crate::pbc::multipole::AtomSites;
 use crate::pbc::screen::{nddo_pair, point_pair, screened_core_core, SwitchRange};
-use crate::scf::{commutator, diis_coeffs, Pm3Options, Reference};
+use crate::scf::{Pm3Options, Reference};
 use crate::system::Molecule;
 
 /// Knobs specific to the periodic path; the electronic-structure ones stay in [`Pm3Options`].
@@ -119,16 +113,61 @@ pub struct PeriodicOptions {
     /// Ewald splitting and cutoffs. `None` derives them from the cell, which is what keeps the
     /// reciprocal sum affordable as the cell grows — see [`EwaldParams::for_cell`].
     pub ewald: Option<EwaldParams>,
-    /// Cutoff (Bohr) for the resonance `β·S` and the exchange, both of which follow the overlap
-    /// and so decay exponentially.
+    /// Where the resonance `β·S` ends (Bohr), which decays like the overlap. It is faded out over
+    /// the last [`RESONANCE_FADES_OVER`].
     pub short_range_cutoff: f64,
+    /// Whether each pair of atoms has its exchange with its nearest image however far away that is,
+    /// as in a molecule. Divide and conquer, whose work has to grow with the size of the system and
+    /// not with its square, ends it at `short_range_cutoff`.
+    pub exchange_at_any_distance: bool,
     /// Cluster radii for the classical D3/H4/X lattice sums.
     pub correction_cutoffs: CorrectionCutoffs,
+    /// The k-points along each lattice vector that the density comes from; see
+    /// [`crate::neighbor::NeighborList::share_exchange`]. Every function that is given k-points sets
+    /// this itself, and one without any samples Γ alone, so there is no reason to change it.
+    pub sampled: [usize; 3],
 }
 
-/// Default resonance/exchange cutoff (Bohr). Valence Slater overlaps are below `1e-12` well
-/// inside this for every PM3 element.
-pub const DEFAULT_SHORT_RANGE_CUTOFF: f64 = 14.0;
+impl PeriodicOptions {
+    /// These options for a density sampled at `kpoints`.
+    pub(crate) fn sampled_at(&self, kpoints: &[crate::pbc::kpoints::KPoint]) -> Self {
+        Self {
+            sampled: crate::pbc::kpoints::divisions_of(kpoints),
+            ..*self
+        }
+    }
+
+    /// The pairs of `molecule` within the cutoffs, their exchange shared out.
+    pub(crate) fn pairs(&self, molecule: &Molecule) -> NeighborList {
+        let cutoff = self.short_range_cutoff.max(self.switch.off);
+        if self.exchange_at_any_distance {
+            return NeighborList::build_with_exchange(molecule, cutoff, self.sampled);
+        }
+        let mut list = NeighborList::build(molecule, cutoff);
+        list.share_exchange(self.sampled);
+        list
+    }
+
+    /// How much of the resonance is left at a distance.
+    pub(crate) fn resonance_at_g<S: crate::dual::Scalar>(&self, r: S) -> S {
+        SwitchRange {
+            on: self.short_range_cutoff - RESONANCE_FADES_OVER,
+            off: self.short_range_cutoff,
+        }
+        .at_g(r)
+    }
+}
+
+/// Default end of the resonance (Bohr). The most diffuse valence orbitals, those of the alkali
+/// metals, overlap by 1e-3 at 14 Bohr.
+pub const DEFAULT_SHORT_RANGE_CUTOFF: f64 = 22.0;
+
+/// The passage in which the resonance is faded out (Bohr).
+pub const RESONANCE_FADES_OVER: f64 = 4.0;
+
+/// The width that [`PeriodicResult::gamma_margin`] compares a cell with (Bohr). Between closed-shell
+/// molecules this far apart the density is gone.
+pub const RESOLVED_BY_GAMMA: f64 = 14.0;
 
 impl Default for PeriodicOptions {
     fn default() -> Self {
@@ -136,7 +175,9 @@ impl Default for PeriodicOptions {
             switch: SwitchRange::default(),
             ewald: None,
             short_range_cutoff: DEFAULT_SHORT_RANGE_CUTOFF,
+            exchange_at_any_distance: true,
             correction_cutoffs: CorrectionCutoffs::default(),
+            sampled: [1; 3],
         }
     }
 }
@@ -178,10 +219,9 @@ pub struct PeriodicResult {
     pub converged: bool,
     /// Narrowest periodic width minus the resonance/exchange cutoff, in Bohr.
     ///
-    /// **Positive means the Γ point alone is enough; negative means it is not** — see the module
-    /// note "When Γ alone is enough". This is a property of the cell and the cutoff, not of the
-    /// convergence: nothing in the SCF reacts to a violation, so this is the one number that says
-    /// whether a Γ-only result can be trusted without a k-mesh or a larger supercell.
+    /// **Positive means that the Γ point alone is exact; negative means that a sampling error is
+    /// left**, which grows as the cell gets narrower — see the module note "When Γ alone is
+    /// enough". Nothing in the SCF reacts to it, so compare with a k-mesh or a larger supercell.
     pub gamma_margin: f64,
 }
 
@@ -227,6 +267,7 @@ pub(crate) struct ImageBlock {
 
 /// Everything derived from the geometry alone, built once per calculation.
 pub(crate) struct Setup {
+    pub positions: Vec<Vec3>,
     pub basis: Basis,
     pub atom_sites: Vec<AtomSites>,
     /// Flattened site list; charges are rewritten each iteration.
@@ -282,32 +323,14 @@ pub(crate) fn occupancy(
     params: &Pm3Parameters,
     options: &Pm3Options,
 ) -> Result<Occupancy> {
-    let charge = if options.charge != 0.0 {
-        options.charge
-    } else {
-        molecule.charge
-    };
-    let multiplicity = options.multiplicity.max(molecule.multiplicity).max(1);
-
-    let mut n_elec = 0.0;
+    let (charge, multiplicity) = crate::scf::charge_and_multiplicity(molecule, options)?;
+    crate::scf::check_options(options)?;
+    let mut nao = 0;
     for atom in &molecule.atoms {
-        n_elec += params.element(atom.z)?.core_charge;
+        nao += params.element(atom.z)?.n_orb;
     }
-    n_elec -= charge;
-    let n_elec_int = n_elec.round() as i64;
-    if (n_elec - n_elec_int as f64).abs() > 1.0e-6 || n_elec_int < 0 {
-        return Err(Pm3Error::InvalidInput(format!(
-            "invalid electron count per cell: {n_elec}"
-        )));
-    }
-    let n_unpaired = (multiplicity - 1) as i64;
-    if (n_elec_int - n_unpaired) < 0 || (n_elec_int - n_unpaired) % 2 != 0 {
-        return Err(Pm3Error::InvalidInput(format!(
-            "electron count {n_elec_int} per cell is incompatible with multiplicity {multiplicity}"
-        )));
-    }
-    let n_alpha = ((n_elec_int + n_unpaired) / 2) as usize;
-    let n_beta = ((n_elec_int - n_unpaired) / 2) as usize;
+    let (n_alpha, n_beta) =
+        crate::scf::count_electrons(molecule, params, nao, charge, multiplicity)?;
     let unrestricted = match options.reference {
         Reference::Auto => n_alpha != n_beta,
         Reference::Uhf => true,
@@ -321,7 +344,7 @@ pub(crate) fn occupancy(
         }
     };
     Ok(Occupancy {
-        n_elec: n_elec_int as f64,
+        n_elec: (n_alpha + n_beta) as f64,
         n_alpha,
         n_beta,
         unrestricted,
@@ -329,19 +352,25 @@ pub(crate) fn occupancy(
 }
 
 /// Run a Γ-point periodic PM3 calculation.
-/// The mixing fraction the Γ path retries with, and how long it gives the retry.
-///
-/// The same 0.9 the k-point ladder uses, for the same measured reason: the failures on this path
-/// are the ones a textbook 0.3–0.5 does not reach.
-const GAMMA_RESCUE_DAMPING: f64 = 0.9;
-const GAMMA_RESCUE_ITERATIONS: usize = 2000;
-
 pub fn run_gamma(
     molecule: &Molecule,
     params: &Pm3Parameters,
     options: &Pm3Options,
     periodic: &PeriodicOptions,
 ) -> Result<PeriodicResult> {
+    run_gamma_near(molecule, params, options, periodic, None)
+}
+
+/// [`run_gamma`] for the state next to `near`, the result for almost the same geometry. Along an
+/// optimization this keeps to one surface, and it is quicker than the search for the ground state.
+pub(crate) fn run_gamma_near(
+    molecule: &Molecule,
+    params: &Pm3Parameters,
+    options: &Pm3Options,
+    periodic: &PeriodicOptions,
+    near: Option<&PeriodicResult>,
+) -> Result<PeriodicResult> {
+    let molecule = &molecule.folded()?;
     crate::pbc::refuse_field(molecule, options)?;
     // A cell with no periodic direction is not an error: it is the isolated case, and running it
     // here rather than through [`crate::scf::run_pm3`] is what gives a large molecule the same
@@ -365,21 +394,7 @@ pub fn run_gamma(
         )));
     }
 
-    // **The same rescue rung the k-point path has**, which this path did not.
-    //
-    // `run_kpoints` retries a stalled SCF with damping and says so; `run_gamma` reported the
-    // failure and stopped, so an 80-atom framework supercell that needed nothing more than a
-    // gentler path simply could not be run — and every Γ consumer inherited that: the analytic
-    // Hessian, phonons, Born charges, the supercell force constants behind a phonon dispersion.
-    //
-    // Damping is admissible here for the reason it is there: it changes the path and not the
-    // fixed point, and `scf_loop` measures its convergence against the **undamped** step
-    // (`new_total.rms_difference(&p_total)`, taken before `damp_into`), so a damped run that
-    // converges has solved the equations that were asked for rather than a softened version.
-    //
-    // Smearing is *not* a second rung here. The Γ path fills by band index rather than through a
-    // chemical potential, so there is no occupation to smear and no certificate to check.
-    let state = match scf_loop(
+    let state = solve(
         molecule,
         params,
         options,
@@ -387,31 +402,8 @@ pub fn run_gamma(
         n_alpha,
         n_beta,
         unrestricted,
-    ) {
-        Ok(state) => state,
-        Err(first @ Pm3Error::ScfNotConverged { .. }) => {
-            // An explicit choice is never second-guessed, exactly as on the k-point path.
-            if options.damping != 0.0 {
-                return Err(first);
-            }
-            let damped = Pm3Options {
-                damping: GAMMA_RESCUE_DAMPING,
-                max_scf: options.max_scf.max(GAMMA_RESCUE_ITERATIONS),
-                ..options.clone()
-            };
-            scf_loop(
-                molecule,
-                params,
-                &damped,
-                &setup,
-                n_alpha,
-                n_beta,
-                unrestricted,
-            )
-            .map_err(|_| first)?
-        }
-        Err(other) => return Err(other),
-    };
+        near,
+    )?;
 
     // Classical corrections are post-SCF and lattice-summed once per geometry; they never enter
     // the Fock matrix, so they are added here and nowhere else. Keeping the single addition site
@@ -496,23 +488,14 @@ struct ScfState {
     converged: bool,
 }
 
-/// Damped SCF over the Γ-point Fock matrix, restricted or unrestricted.
+/// The ground state at the Γ point, by the search that the molecular SCF makes (see
+/// [`crate::scf_engine`]).
 ///
-/// The two references share every line here. An unrestricted step diagonalizes two Fock matrices
-/// instead of one and occupies each with weight 1; a restricted step is the special case
-/// `P^α = P^β = ½P`, which is why the same [`build_periodic_fock`] serves both — it already takes
-/// the total density for Coulomb and a spin density for exchange.
-///
-/// The long-range field is built from the **total** density in both cases: the lattice sum sees
-/// charge, not spin.
-///
-/// Convergence is damping for the first few cycles and then plain Pulay CDIIS. The periodic Fock
-/// carries an extra density-dependent Ewald term on top of the molecular one, but `[F, P]` still
-/// vanishes exactly at the fixed point, so the ordinary extrapolation applies to it unchanged.
-/// Simpler than [`crate::scf`]'s A-DIIS/CDIIS hybrid, whose incremental history bookkeeping is
-/// tangled with the molecular Fock builder — but worth having: damping alone needed roughly 38
-/// cycles on the systems here, and every cycle costs a full lattice sum.
-fn scf_loop(
+/// The periodic Fock matrix has one more term than the molecular one, the lattice sum's potential of
+/// the electrons, and that is linear in the density as the others are. So the same engine takes both,
+/// and a molecule in a large cell ends in the state that it has alone.
+#[allow(clippy::too_many_arguments)]
+fn solve(
     molecule: &Molecule,
     params: &Pm3Parameters,
     options: &Pm3Options,
@@ -520,433 +503,112 @@ fn scf_loop(
     n_alpha: usize,
     n_beta: usize,
     unrestricted: bool,
+    near: Option<&PeriodicResult>,
 ) -> Result<ScfState> {
     let nao = setup.basis.nao;
-    let total = initial_density(molecule, params, &setup.basis)?;
-    let n_electrons = (n_alpha + n_beta) as f64;
-    let scale = |fraction: f64| -> Matrix {
-        let mut out = total.clone();
-        for value in out.as_mut_slice() {
-            *value *= fraction;
-        }
-        out
-    };
-    // Two different guesses, for the reason [`crate::scf`] gives at its own UHF entry point.
-    //
-    // A restricted run starts from the superposition of atomic densities, which is close to the
-    // converged density and keeps the frozen RHF results reproducible.
-    //
-    // An unrestricted run cannot: scaling one SAD density by `n_α/n_elec` and `n_β/n_elec` gives
-    // two densities that differ only in magnitude, so α and β see the same potential shape and
-    // the iteration starts inside the spin-symmetric subspace. For the methyl radical that
-    // subspace contains a *stationary point* 4.8 eV above the UHF minimum — plain damping needs
-    // roughly 25 wasted cycles to be repelled from it, and CDIIS, which solves `[F,P] = 0`
-    // without regard to whether the solution is a minimum, converges neatly onto it instead. So
-    // occupy core-Hamiltonian orbitals to the two aufbau counts and let the unequal occupations
-    // break the symmetry from the first cycle.
-    let (mut p_alpha, mut p_beta) = if unrestricted {
-        let (_, guess) = symmetric_eigen(&setup.h_core)?;
-        (
-            guess.leading_columns_gram(n_alpha, 1.0),
-            guess.leading_columns_gram(n_beta, 1.0),
-        )
+    let counts = if unrestricted {
+        vec![n_alpha, n_beta]
     } else {
-        (
-            scale(if n_electrons > 0.0 {
-                n_alpha as f64 / n_electrons
-            } else {
-                0.5
-            }),
-            scale(if n_electrons > 0.0 {
-                n_beta as f64 / n_electrons
-            } else {
-                0.5
-            }),
-        )
+        vec![n_alpha]
     };
-
-    let mut last_energy = f64::INFINITY;
-    // The most recent RMS density change, kept so a failure can report how far off it was.
-    let mut last_change = f64::INFINITY;
-    let mut converged = false;
-    let mut iterations = 0;
-    let mut mo_energies = vec![0.0; nao];
-    let mut mo_energies_beta: Option<Vec<f64>> = None;
-    let mut mo_coeff = Matrix::zeros(nao, nao);
-    let mut history: Vec<DiisSlot> = Vec::new();
-    // Enough damping to hold the density steady while the Ewald potential is still moving.
-    let damping = if options.damping > 0.0 {
-        options.damping.clamp(0.0, 0.95)
-    } else {
-        0.3
-    };
-
-    // A restricted run uses the molecular path's accelerator: A-DIIS far from the fixed point,
-    // Pulay CDIIS once the commutator is small.
-    //
-    // This is not a refinement. Plain CDIIS interpolates the Fock matrix with unconstrained
-    // weights and has no notion of the energy going down, so far from convergence it can move
-    // to a worse iterate; damping is the only thing holding it, and how much damping is enough
-    // grows with the system. Measured on a chain of identical waters, CDIIS with the standard
-    // damping converged at 56 molecules, failed at 58, converged again at 66, and failed at
-    // every size beyond — an erratic pattern that says the iteration is being held rather than
-    // driven. A-DIIS constrains its weights to the simplex and minimizes an energy surrogate,
-    // which is what makes the large end converge at all.
-    //
-    // An unrestricted run keeps plain CDIIS, exactly as the molecular unrestricted path does:
-    // the A-DIIS surrogate is built from `⟨D, F⟩` and there is one such product per spin, so
-    // feeding it a single channel would optimize the wrong functional.
-    let accelerator = if !unrestricted
-        && options.use_diis
-        && crate::scf::diis_depth_fits(nao, 3, options.scf_memory_mb)
-    {
-        Some(crate::scf::AccelHistory::new(
-            crate::scf::diis_depth(nao, 3, options.scf_memory_mb),
-            true,
-        ))
-    } else {
-        None
-    };
-    let mut accelerator = accelerator;
-
-    // Where a periodic iteration's time goes, cumulative over the run. Three candidates, and
-    // reading the code does not settle which dominates: the Ewald field is a lattice sum, the
-    // Fock build is a serial loop over pairs, and the diagonalization is the `O(N³)` term.
-    // `examples/periodic_profile.rs` measures the whole; this splits it. Set `PM3_GAMMA_PROFILE=1`.
-    let profile = std::env::var_os("PM3_GAMMA_PROFILE").is_some();
-    let (mut t_field, mut t_fock, mut t_eigen) = (0.0f64, 0.0f64, 0.0f64);
-    let clock = std::time::Instant::now();
-    let mut since = clock.elapsed().as_secs_f64();
-
-    for iteration in 1..=options.max_scf {
-        iterations = iteration;
-        let p_total = add(&p_alpha, &p_beta);
-
-        // The electrons' own long-range field, from the total density.
-        let electrons = electron_field(setup, &p_total)?;
-        if profile {
-            let now = clock.elapsed().as_secs_f64();
-            t_field += now - since;
-            since = now;
-        }
-
-        let mut fock_alpha = build_periodic_fock(molecule, params, setup, &p_total, &p_alpha)?;
-        add_site_potential(setup, &mut fock_alpha, &electrons);
-        let mut fock_beta = if unrestricted {
-            let mut beta = build_periodic_fock(molecule, params, setup, &p_total, &p_beta)?;
-            add_site_potential(setup, &mut beta, &electrons);
-            beta
-        } else {
-            fock_alpha.clone()
-        };
-        if profile {
-            let now = clock.elapsed().as_secs_f64();
-            t_fock += now - since;
-            since = now;
-        }
-
-        // The energy the convergence test watches, evaluated *here* — at the current density,
-        // with the Fock matrix that density produces, before any extrapolation touches it.
-        //
-        // This is the only pairing that is the actual PM3 energy of an actual state. Taking it
-        // after extrapolation pairs a combination of history Fock matrices with a density that
-        // belongs to none of them, and the result stops moving once the extrapolation weights
-        // settle — which is not the same thing as the SCF having converged. On long chains that
-        // let the iteration stop early enough to leave tens of millielectronvolts on the table,
-        // varying with something as inert as where the molecule sat in space.
-        let electronic = 0.5
-            * (p_total.frobenius_dot(&setup.h_core)
-                + p_alpha.frobenius_dot(&fock_alpha)
-                + p_beta.frobenius_dot(&fock_beta));
-
-        // The `[F, P]` commutator, the same error the molecular path uses.
-        let error = spin_commutator(&fock_alpha, &p_alpha, &fock_beta, &p_beta, unrestricted);
-        let error_norm = error.frobenius_dot(&error).sqrt();
-
-        if let Some(accelerator) = accelerator.as_mut() {
-            let norm_squared = accelerator.push(fock_alpha.clone(), error, Some(p_alpha.clone()));
-            let extrapolated = if norm_squared.sqrt() > options.adiis_switch {
-                accelerator.adiis()
+    let weight = if unrestricted { 1.0 } else { 2.0 };
+    let atoms = initial_density(molecule, params, &setup.basis)?;
+    let held: f64 = (0..nao).map(|i| atoms[(i, i)]).sum();
+    let guess: Vec<Matrix> = counts
+        .iter()
+        .map(|&n| {
+            let electrons = weight * n as f64;
+            let mut p = if held > 0.0 {
+                atoms.clone()
             } else {
-                accelerator.cdiis()
+                Matrix::identity(nao)
             };
-            // A refused solve (a singular Gram, or a history of one) leaves the plain Fock.
-            fock_alpha =
-                extrapolated.unwrap_or_else(|| accelerator.focks[accelerator.len() - 1].clone());
-            fock_beta = fock_alpha.clone();
+            let part = electrons / if held > 0.0 { held } else { nao.max(1) as f64 };
+            p.as_mut_slice().iter_mut().for_each(|x| *x *= part);
+            p
+        })
+        .collect();
+    let total = |p: &[Matrix]| match p {
+        [a, b] => add(a, b),
+        _ => p[0].clone(),
+    };
+    let fock = |p: &[Matrix]| -> Result<Vec<Matrix>> {
+        let whole = total(p);
+        let electrons = electron_field(setup, &whole)?;
+        let half;
+        let spins = if p.len() == 1 {
+            let mut h = whole.clone();
+            h.as_mut_slice().iter_mut().for_each(|x| *x *= 0.5);
+            half = [h];
+            &half[..]
         } else {
-            history.push(DiisSlot {
-                fock_alpha: fock_alpha.clone(),
-                fock_beta: unrestricted.then(|| fock_beta.clone()),
-                error,
-            });
-            if history.len() > DIIS_DEPTH {
-                history.remove(0);
-            }
-            if let Some((first, coefficients)) = extrapolation_weights(&history) {
-                let kept = &history[first..];
-                fock_alpha = extrapolate(&coefficients, kept.iter().map(|s| &s.fock_alpha));
-                fock_beta = if unrestricted {
-                    extrapolate(
-                        &coefficients,
-                        kept.iter().map(|s| {
-                            s.fock_beta
-                                .as_ref()
-                                .expect("unrestricted slots always carry a beta Fock")
-                        }),
-                    )
-                } else {
-                    fock_alpha.clone()
-                };
-            }
-        }
-
-        let (energies_alpha, coefficients_alpha) = symmetric_eigen(&fock_alpha)?;
-        let new_alpha = coefficients_alpha.leading_columns_gram(n_alpha, 1.0);
-
-        let (new_beta, energies_beta) = if unrestricted {
-            let (energies_beta, coefficients_beta) = symmetric_eigen(&fock_beta)?;
-            let new_beta = coefficients_beta.leading_columns_gram(n_beta, 1.0);
-            (new_beta, energies_beta)
-        } else {
-            (new_alpha.clone(), energies_alpha.clone())
+            p
         };
-
-        if profile {
-            let now = clock.elapsed().as_secs_f64();
-            t_eigen += now - since;
-            since = now;
+        spins
+            .iter()
+            .map(|spin| {
+                let mut f = build_periodic_fock(molecule, params, setup, &whole, spin)?;
+                add_site_potential(setup, &mut f, &electrons);
+                Ok(f)
+            })
+            .collect()
+    };
+    let response = |p: &[Matrix]| -> Result<Vec<Matrix>> {
+        let mut f = fock(p)?;
+        for f in &mut f {
+            *f = subtract(f, &setup.h_core);
         }
-
-        let new_total = add(&new_alpha, &new_beta);
-        let change = new_total.rms_difference(&p_total);
-
-        // Damping carries the first few cycles, where the Ewald potential is still moving and the
-        // extrapolation has nothing to extrapolate from. Once the commutator error is small,
-        // CDIIS is doing the work and damping would only slow it down — but the handover has to
-        // wait for a genuinely small error: dropping damping while the density is still far out
-        // lets an open-shell run slide into the spin-symmetric solution instead of the UHF one.
-        let effective_damping = if accelerator.is_some() || error_norm < DAMPING_HANDOVER {
-            0.0
-        } else {
-            damping
-        };
-        damp_into(&mut p_alpha, &new_alpha, effective_damping);
-        damp_into(&mut p_beta, &new_beta, effective_damping);
-        mo_energies = energies_alpha;
-        mo_coeff = coefficients_alpha;
-        mo_energies_beta = unrestricted.then_some(energies_beta);
-
-        if (electronic - last_energy).abs() < options.e_tol && change < options.p_tol {
-            converged = true;
-            break;
+        Ok(f)
+    };
+    let scrambler = crate::scramble::Scrambler::new(molecule, &setup.basis, params);
+    let problem = crate::scf_engine::Problem {
+        nao,
+        n_occ: counts.clone(),
+        weight,
+        h_core: &setup.h_core,
+        fock: &fock,
+        response: &response,
+        energy_offset: &|_| Ok(0.0),
+        crystal: true,
+        scrambler: &scrambler,
+    };
+    let controls = crate::scf::controls(options, nao, counts.len());
+    let near = near.map(|s| match &s.spin_density {
+        Some(spin) if unrestricted => {
+            let mut p = [add(&s.density, spin), subtract(&s.density, spin)];
+            for p in &mut p {
+                p.as_mut_slice().iter_mut().for_each(|x| *x *= 0.5);
+            }
+            p.to_vec()
         }
-        last_energy = electronic;
-        last_change = change;
-    }
-
-    if profile {
-        let total = t_field + t_fock + t_eigen;
-        let share = |t: f64| if total > 0.0 { 100.0 * t / total } else { 0.0 };
-        eprintln!(
-            "[gamma profile] {} atoms, {} AOs, {iterations} iterations, {:.3} s accounted for",
-            molecule.atoms.len(),
-            setup.basis.nao,
-            total,
-        );
-        eprintln!(
-            "  Ewald field      {:>8.3} s  {:>5.1}%   ({:.2} ms/iteration)",
-            t_field,
-            share(t_field),
-            1000.0 * t_field / iterations.max(1) as f64,
-        );
-        // Which half of the lattice sum, since that is where nearly all of it is. Cumulative
-        // over the process rather than over this call, so read the differences between runs.
-        let (real, reciprocal, corrections) = crate::pbc::ewald::profile_snapshot();
-        eprintln!(
-            "    real space     {real:>8.3} s | reciprocal {reciprocal:>8.3} s | \
-             corrections {corrections:>8.3} s   (process totals)"
-        );
-        eprintln!(
-            "  Fock build       {:>8.3} s  {:>5.1}%   ({:.2} ms/iteration)",
-            t_fock,
-            share(t_fock),
-            1000.0 * t_fock / iterations.max(1) as f64,
-        );
-        eprintln!(
-            "  diagonalization  {:>8.3} s  {:>5.1}%   ({:.2} ms/iteration)",
-            t_eigen,
-            share(t_eigen),
-            1000.0 * t_eigen / iterations.max(1) as f64,
-        );
-    }
-
-    if !converged {
-        // The density change, not a hardcoded `NaN`.
-        //
-        // This used to report `f64::NAN` unconditionally, so every non-convergence here came
-        // back as "error=NaN" whether the run had blown up or merely stopped a decade short. A
-        // caller cannot tell those apart from that message, and they call for opposite responses.
-        //
-        // The Γ margin goes in the message too, because when it is negative it is usually the
-        // cause and never appears in what the user was looking at. `P(Γ)` stands in for `P(0, T)`
-        // at every image, and in a cell narrower than the exchange range that substitution is
-        // being asked to hold for images that genuinely overlap — a diamond or a perovskite in
-        // its conventional cell, where the answer is not "damp harder" but "use a k-mesh".
-        let margin = setup.gamma_margin;
-        if margin <= 0.0 {
-            return Err(Pm3Error::InvalidInput(format!(
-                "the Gamma-point SCF did not converge after {iterations} iterations (density \
-                 change {last_change:.3e} against a tolerance of {:.1e}), and the Gamma margin is \
-                 {margin:+.2} Bohr. A margin at or below zero means one k-point cannot represent \
-                 this cell: `P(Gamma)` is standing in for the density at images that overlap the \
-                 exchange range. More iterations or damping will not fix that -- use a k-mesh \
-                 (`--kpts` / `KpointOptions`), or a supercell wide enough to make the margin \
-                 positive.",
-                options.p_tol
-            )));
+        _ => {
+            let mut p = s.density.clone();
+            let part = if unrestricted { 0.5 } else { 1.0 };
+            p.as_mut_slice().iter_mut().for_each(|x| *x *= part);
+            vec![p; counts.len()]
         }
+    });
+    let mut s = crate::scf_engine::solve_near(&problem, near, guess, &controls)?;
+    if !s.converged {
         return Err(Pm3Error::ScfNotConverged {
-            iterations,
-            error: last_change,
+            iterations: s.iterations,
+            error: s.ratio,
             diagnosis: None,
         });
     }
-
-    // Evaluate the energy at the density that is actually returned, with the Fock matrix that
-    // density produces — not with the last one the loop happened to hold.
-    //
-    // Inside the loop, `fock_alpha` is the *extrapolated* Fock (a combination of history
-    // entries, which is the whole point of DIIS) and the density paired with it is the freshly
-    // diagonalized `new_alpha`, while what leaves this function is the damped and extrapolated
-    // `p_alpha`. Neither mismatch is visible in the convergence test, which only asks that the
-    // energy stop moving: a stable set of extrapolation weights makes a *wrong* energy stop
-    // moving just as convincingly as a right one.
-    //
-    // The error is normally far below the tolerance, which is why it went unnoticed. It is not
-    // always: on a chain of 92 water molecules the reported energy was 1.03 eV above the
-    // molecular path's while the two converged densities agreed to 6e-5 electrons per atom —
-    // an energy discrepancy with no corresponding difference in the state. The molecular path
-    // (`crate::scf::rhf_loop`) and the divide-and-conquer path have always rebuilt here; this
-    // one had not.
-    let density = add(&p_alpha, &p_beta);
-    let electrons = electron_field(setup, &density)?;
-
-    let electron_ewald_ev = electrons.energy_ev;
-    let mut fock_alpha = build_periodic_fock(molecule, params, setup, &density, &p_alpha)?;
-    add_site_potential(setup, &mut fock_alpha, &electrons);
-    let fock_beta = if unrestricted {
-        let mut beta = build_periodic_fock(molecule, params, setup, &density, &p_beta)?;
-        add_site_potential(setup, &mut beta, &electrons);
-        beta
-    } else {
-        fock_alpha.clone()
-    };
-    let electronic_ev = 0.5
-        * (density.frobenius_dot(&setup.h_core)
-            + p_alpha.frobenius_dot(&fock_alpha)
-            + p_beta.frobenius_dot(&fock_beta));
-
-    let spin_density = unrestricted.then(|| subtract(&p_alpha, &p_beta));
+    let density = total(&s.densities);
+    let electron_ewald_ev = electron_field(setup, &density)?.energy_ev;
     Ok(ScfState {
+        spin_density: unrestricted.then(|| subtract(&s.densities[0], &s.densities[1])),
         density,
-        spin_density,
-        mo_energies,
-        mo_energies_beta,
-        mo_coeff,
-        electronic_ev,
+        mo_energies_beta: unrestricted.then(|| s.energies.remove(1)),
+        mo_energies: s.energies.remove(0),
+        mo_coeff: s.coeff.remove(0),
+        electronic_ev: s.energy,
         electron_ewald_ev,
-        iterations,
-        converged,
+        iterations: s.iterations,
+        converged: true,
     })
-}
-
-/// How many Fock/error pairs the periodic CDIIS keeps.
-const DIIS_DEPTH: usize = 8;
-
-/// Commutator norm below which damping is switched off and CDIIS runs unassisted.
-pub(crate) const DAMPING_HANDOVER: f64 = 1.0e-2;
-
-/// Largest `Σ|c_i|` accepted from the CDIIS solve.
-///
-/// The extrapolation is an interpolation only in spirit — the coefficients are unconstrained in
-/// sign, and once the error vectors go nearly linearly dependent the solve answers with large
-/// cancelling weights that amplify whatever noise is left. Refusing those and retrying on a
-/// shorter history is what keeps the tail of the SCF monotone.
-const MAX_DIIS_WEIGHT: f64 = 20.0;
-
-/// CDIIS weights for the longest suffix of the history that gives a well-behaved solve.
-///
-/// Returns the index the suffix starts at along with its coefficients.
-fn extrapolation_weights(history: &[DiisSlot]) -> Option<(usize, Vec<f64>)> {
-    for first in 0..history.len().saturating_sub(1) {
-        let errors: Vec<Matrix> = history[first..]
-            .iter()
-            .map(|slot| slot.error.clone())
-            .collect();
-        let Some(coefficients) = diis_coeffs(&errors) else {
-            continue;
-        };
-        // `diis_coeffs` returns the Lagrange multiplier as a trailing entry; the weights are
-        // the leading `errors.len()`.
-        let weight: f64 = coefficients
-            .iter()
-            .take(errors.len())
-            .map(|c| c.abs())
-            .sum();
-        if weight.is_finite() && weight <= MAX_DIIS_WEIGHT {
-            return Some((first, coefficients));
-        }
-    }
-    None
-}
-
-/// One CDIIS history entry. `fock_beta` is `None` for a restricted run, where it would only ever
-/// be a copy of the alpha matrix.
-struct DiisSlot {
-    fock_alpha: Matrix,
-    fock_beta: Option<Matrix>,
-    error: Matrix,
-}
-
-/// The CDIIS error for one SCF cycle.
-///
-/// Restricted runs use `[F, P^α]` directly. Unrestricted runs stack the two spin commutators into
-/// one `2·nao × nao` matrix so that [`diis_coeffs`]'s Frobenius products come out as the sum over
-/// both channels — the standard UHF metric — with no change to the solver.
-fn spin_commutator(
-    fock_alpha: &Matrix,
-    p_alpha: &Matrix,
-    fock_beta: &Matrix,
-    p_beta: &Matrix,
-    unrestricted: bool,
-) -> Matrix {
-    let alpha = commutator(fock_alpha, p_alpha);
-    if !unrestricted {
-        return alpha;
-    }
-    let beta = commutator(fock_beta, p_beta);
-    let mut stacked = Matrix::zeros(2 * alpha.rows, alpha.cols);
-    let split = alpha.as_slice().len();
-    stacked.as_mut_slice()[..split].copy_from_slice(alpha.as_slice());
-    stacked.as_mut_slice()[split..].copy_from_slice(beta.as_slice());
-    stacked
-}
-
-/// `Σ_i c_i F_i` over the history.
-fn extrapolate<'a>(coefficients: &[f64], focks: impl Iterator<Item = &'a Matrix>) -> Matrix {
-    let mut out: Option<Matrix> = None;
-    for (c, fock) in coefficients.iter().zip(focks) {
-        let accumulator = out.get_or_insert_with(|| Matrix::zeros(fock.rows, fock.cols));
-        for (slot, value) in accumulator
-            .as_mut_slice()
-            .iter_mut()
-            .zip(fock.as_slice().iter())
-        {
-            *slot += c * value;
-        }
-    }
-    out.expect("diis_coeffs only returns coefficients for a non-empty history")
 }
 
 fn add(a: &Matrix, b: &Matrix) -> Matrix {
@@ -963,12 +625,6 @@ fn subtract(a: &Matrix, b: &Matrix) -> Matrix {
         *slot -= value;
     }
     out
-}
-
-fn damp_into(current: &mut Matrix, fresh: &Matrix, damping: f64) {
-    for (slot, value) in current.as_mut_slice().iter_mut().zip(fresh.as_slice()) {
-        *slot = damping * *slot + (1.0 - damping) * value;
-    }
 }
 
 /// Superposition of neutral atomic densities — the guess the molecular path uses.
@@ -1425,9 +1081,7 @@ pub(crate) fn build_setup(
         &ewald_context,
     )?;
 
-    let cutoff = periodic.short_range_cutoff.max(periodic.switch.off);
-    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-    let list = NeighborList::build_from_positions(&positions, Some(&cell), cutoff);
+    let list = periodic.pairs(molecule);
 
     let mut h_core = Matrix::zeros(basis.nao, basis.nao);
     for (mu, ao) in basis.aos.iter().enumerate() {
@@ -1505,40 +1159,44 @@ pub(crate) fn build_setup(
         // No halving here: unlike the on-site terms, each `(a, b, T)` block is visited exactly
         // once by the neighbour list, and the visit `(b, a, −T)` fills the transposed block.
         //
-        // Both are cut off at the same radius, beyond which the exchange contribution is zero
-        // however large the integral is, because the inter-atomic density matrix multiplying it
-        // has decayed. That reasoning is sound for the partners it was written for and breaks
-        // down once the cell is narrower than the cutoff, since `P(Γ)` is then attributable to
-        // more than one image — see the module note "When Γ alone is enough" and
-        // [`PeriodicResult::gamma_margin`], which reports the condition.
-        if pair.r <= periodic.short_range_cutoff {
+        // The density between two atoms decays, and the exchange with it, while the integral does
+        // not. Each pair has it with one image; see `PairImage::share`.
+        let resonance_left = periodic.resonance_at_g(pair.r);
+        if resonance_left > 0.0 || pair.share > 0.0 {
             let s_block = pair_overlap(first, second, dvec)?;
             let mut resonance = vec![0.0; na * nb];
             for mu in 0..na {
                 let bi = resonance_beta(first, basis.aos[off_first + mu].orb);
                 for la in 0..nb {
                     let bj = resonance_beta(second, basis.aos[off_second + la].orb);
-                    resonance[mu * nb + la] = 0.5 * (bi + bj) * s_block[mu][la];
+                    resonance[mu * nb + la] = resonance_left * 0.5 * (bi + bj) * s_block[mu][la];
                 }
             }
-            let (norb_a, norb_b) = (basis.atom_norb[a], basis.atom_norb[b]);
-            let exchange = oriented(&te.w, None, 1.0, te.npack_i, te.npack_j, heavy_first);
-            // The Γ path wants these summed over images; it contracts the sum against `P(Γ)`,
-            // which is the one density it has.
-            accumulate(
-                &mut summed.entry((a, b)).or_default().exchange,
-                exchange.clone(),
-            );
-            images.push(ImageBlock {
-                a,
-                b,
-                t: pair.t,
-                resonance: orient_rectangular(&resonance, na, nb, heavy_first),
-                exchange,
-                norb_a,
-                norb_b,
-                npack_b: norb_b * (norb_b + 1) / 2,
-            });
+            // Far fewer pairs overlap by more than this than are in the list.
+            if pair.share == 0.0 && resonance.iter().all(|h| h.abs() < 1.0e-10) {
+                resonance.clear();
+            }
+            if !resonance.is_empty() {
+                let (norb_a, norb_b) = (basis.atom_norb[a], basis.atom_norb[b]);
+                let share = pair.share;
+                let exchange = oriented(&te.w, None, share, te.npack_i, te.npack_j, heavy_first);
+                // The Γ path wants these summed over images; it contracts the sum against `P(Γ)`,
+                // which is the one density it has.
+                if share > 0.0 {
+                    let sums = summed.entry((a, b)).or_default();
+                    accumulate(&mut sums.exchange, exchange.clone());
+                }
+                images.push(ImageBlock {
+                    a,
+                    b,
+                    t: pair.t,
+                    resonance: orient_rectangular(&resonance, na, nb, heavy_first),
+                    exchange,
+                    norb_a,
+                    norb_b,
+                    npack_b: norb_b * (norb_b + 1) / 2,
+                });
+            }
         }
 
         // Coulomb: the screened correction, over the whole switch range.
@@ -1631,6 +1289,7 @@ pub(crate) fn build_setup(
     }
 
     Ok(Setup {
+        positions: molecule.atoms.iter().map(|a| a.position).collect(),
         cell,
         basis,
         atom_sites,
@@ -1651,7 +1310,7 @@ pub(crate) fn build_setup(
             .periodic_widths()
             .into_iter()
             .fold(f64::INFINITY, |narrowest, (_, width)| narrowest.min(width))
-            - periodic.short_range_cutoff,
+            - RESOLVED_BY_GAMMA,
     })
 }
 
@@ -1848,7 +1507,8 @@ mod tests {
     #[test]
     fn a_supercell_reproduces_the_single_cell_energy_eight_times_over() {
         let params = Pm3Parameters::standard().unwrap();
-        for edge in [18.0_f64, 22.0] {
+        // Beyond the reach of the resonance, which Γ folds onto one block.
+        for edge in [26.0_f64, 30.0] {
             let mut one = Molecule::from_xyz_str(WATER, 0.0).unwrap();
             one.cell = Some(Cell::cubic(edge).unwrap());
             let eight = supercell(&one, edge, 2);
@@ -1870,37 +1530,26 @@ mod tests {
         }
     }
 
-    /// The other side of that condition, stated so it cannot regress silently.
+    /// The Γ point of a cell that is narrower than the range of the exchange gives what the k-mesh
+    /// gives, up to what the density between neighbours is really worth.
     ///
-    /// Squeezing the cell until an image enters the exchange cutoff makes the Γ-point energy
-    /// wrong by tens of eV — not because a sum is miscounted, but because one k-point substitutes
-    /// `P(Γ)` for a `P(0, T)` that has decayed to nothing. The SCF converges perfectly well onto
-    /// it, so nothing but the geometry reveals the problem. See the module note.
+    /// With every image of a pair charged for the one density `P(Γ)`, this cell came out 4 eV too low
+    /// and one of 5 Å 150 eV. See [`crate::neighbor::NeighborList::share_exchange`].
     #[test]
-    fn an_image_inside_the_exchange_cutoff_breaks_the_gamma_point() {
+    fn images_inside_the_exchange_cutoff_are_not_counted_twice() {
         let params = Pm3Parameters::standard().unwrap();
-        let mut one = Molecule::from_xyz_str(WATER, 0.0).unwrap();
-        one.cell = Some(Cell::cubic(14.0).unwrap());
-        let eight = supercell(&one, 14.0, 2);
         let options = Pm3Options::default();
         let periodic = PeriodicOptions::default();
-        let single = run_gamma(&one, &params, &options, &periodic).unwrap();
-        let folded = run_gamma(&eight, &params, &options, &periodic).unwrap();
-
-        assert!(
-            single.gamma_margin <= 0.0,
-            "a 14 Bohr cell is exactly at the 14 Bohr exchange cutoff, not beyond it"
-        );
-        assert!(single.converged, "the wrong answer converges cleanly");
-        assert!(
-            (single.total_ev - folded.total_ev / 8.0).abs() > 1.0,
-            "the Γ-point sampling error is supposed to be large here"
-        );
-        // The supercell holds the same eight molecules 14 Bohr apart, and its own images are 28
-        // Bohr out — so it satisfies the condition and lands near the isolated-molecule value.
-        // That the *contents* are 14 Bohr apart is beside the point: the criterion is the cell
-        // width, because that is what decides whether `P(Γ)` belongs to one image or several.
-        assert!(folded.gamma_margin > 0.0);
+        for (edge, allowed) in [(14.0, 5.0e-3), (9.5, 0.2)] {
+            let mut one = Molecule::from_xyz_str(WATER, 0.0).unwrap();
+            one.cell = Some(Cell::cubic(edge).unwrap());
+            let eight = supercell(&one, edge, 2);
+            let single = run_gamma(&one, &params, &options, &periodic).unwrap();
+            let folded = run_gamma(&eight, &params, &options, &periodic).unwrap();
+            assert!(single.gamma_margin <= 0.0);
+            let difference = (single.total_ev - folded.total_ev / 8.0).abs();
+            assert!(difference < allowed, "edge {edge}: {difference:.3e} eV");
+        }
     }
 
     /// A non-polar molecule alone in a cell has essentially no interaction with its own images,

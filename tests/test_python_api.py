@@ -632,7 +632,8 @@ def test_a_periodic_optimization_writes_the_cell_into_the_geometry_it_saves(tmp_
         ["pm3-rs", "optimize", str(xyz), "--cell", CELL_ANGSTROM, "--max-steps", "2"]
     )
     capfd.readouterr()
-    assert code == 0
+    # Two steps are too few, which the exit code says; the geometry they led to is written.
+    assert code != 0
 
     written = tmp_path / "water.pm3opt.xyz"
     assert written.exists(), "the periodic optimizer wrote no geometry"
@@ -1116,7 +1117,7 @@ def test_the_dynamical_matrix_is_reachable_from_both_python_layers():
     assert np.allclose(imaginary, np.asarray(full["imag"]))
 
 
-def test_the_heavy_ase_results_are_computed_once_per_geometry():
+def test_the_heavy_ase_results_are_computed_once_per_geometry(monkeypatch):
     """Asking twice must not calculate twice, and moving an atom must not reuse the old answer.
 
     These are not ASE properties -- `ase.vibrations` and `ase.phonons` build their own force
@@ -1131,15 +1132,23 @@ def test_the_heavy_ase_results_are_computed_once_per_geometry():
     atoms = Atoms("OH2", positions=WATER_POSITIONS)
     atoms.calc = PM3()
 
+    from pm3_rs import native
+
+    calls = []
+    compute = native.ir_spectrum
+    monkeypatch.setattr(native, "ir_spectrum", lambda *a, **k: calls.append(1) or compute(*a, **k))
     first = atoms.calc.get_ir_spectrum(atoms)
-    again = atoms.calc.get_ir_spectrum(atoms)
-    assert again is first, "the second call rebuilt a Hessian it already had"
+    # What a caller does to the answer stays with the caller.
+    first["frequencies_cm"][0] = -1.0
+    first = atoms.calc.get_ir_spectrum(atoms)
+    assert first["frequencies_cm"][0] != -1.0
+    assert len(calls) == 1, "the second call rebuilt a Hessian it already had"
 
     moved = atoms.copy()
     moved.positions[1, 1] += 0.05
     moved.calc = atoms.calc
     after = atoms.calc.get_ir_spectrum(moved)
-    assert after is not first, "a moved atom must invalidate the cache"
+    assert len(calls) == 2, "a moved atom must invalidate the cache"
     assert not np.allclose(after["frequencies_cm"], first["frequencies_cm"])
 
 
@@ -1153,7 +1162,6 @@ def test_a_phonon_cache_is_keyed_on_the_wavevector():
     atoms.calc = PM3()
 
     quarter = atoms.calc.get_phonons(atoms, q=[0.25, 0.0, 0.0])
-    assert atoms.calc.get_phonons(atoms, q=[0.25, 0.0, 0.0]) is quarter
+    assert atoms.calc.get_phonons(atoms, q=[0.25, 0.0, 0.0]) == quarter
     boundary = atoms.calc.get_phonons(atoms, q=[0.5, 0.0, 0.0])
-    assert boundary is not quarter
     assert not np.allclose(boundary["frequencies_cm"], quarter["frequencies_cm"])

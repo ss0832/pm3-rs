@@ -204,7 +204,7 @@ fn cell_dipole(
 fn the_born_charges_match_a_finite_difference_of_the_cell_dipole() {
     let params = Pm3Parameters::standard().unwrap();
     let periodic = PeriodicOptions::default();
-    let molecule = cell_of(WATER, 14.0);
+    let molecule = cell_of(WATER, 22.0);
     let analytic = born_charges(&molecule, &params, &options(), &periodic).unwrap();
 
     let step = 1.0e-4;

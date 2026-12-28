@@ -1,8 +1,9 @@
 [package]
 name = "pm3-rs"
-version = "0.2.5"
+version = "1.0.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/ss0832/pm3-rs"
 authors = ["ss0832"]
 description = "Rust-native PM3 semiempirical NDDO method for molecules and periodic systems (1D/2D/3D, Gamma-point and k-point): heats of formation, analytic gradients, stress, Hessians and DFPT phonons, divide-and-conquer linear scaling, D3/H4/X corrections, MOPAC special atoms and lanthanide sparkles, Rust, Python and ASE APIs."
 autobins = false
@@ -16,6 +17,10 @@ crate-type = ["rlib", "cdylib"]
 [[bin]]
 name = "pm3_rs_cli"
 path = "src/bin/pm3_rs.rs"
+
+[lints.rust]
+# `src/proofs.rs` is for `cargo kani` alone, which sets this.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [profile.release]
 opt-level = 3
@@ -36,7 +41,7 @@ debug-assertions = true
 [dependencies]
 faer = { version = "0.24", default-features = false, features = ["std", "linalg", "rayon"] }
 rayon = "1.10"
-pyo3 = { version = "0.23.5", optional = true, features = ["extension-module", "abi3-py39"] }
+pyo3 = { version = "0.30.1", optional = true, features = ["extension-module", "abi3-py39"] }
 
 [features]
 default = []

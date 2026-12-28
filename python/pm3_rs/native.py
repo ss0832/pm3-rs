@@ -32,8 +32,22 @@ import numpy as np
 from . import _native
 
 
+def _whole(value, name):
+    """``value`` as an int, or a ValueError. ``int()`` alone would make 2 out of 2.9."""
+    number = float(value)
+    if not number.is_integer():
+        raise ValueError(f"{name} must be a whole number, not {value!r}")
+    return int(number)
+
+
+def _mesh(values, name="kpts"):
+    if values is None:
+        return None
+    return [_whole(v, name) for v in np.asarray(values).reshape(-1)]
+
+
 def _as_lists(numbers, positions):
-    numbers = [int(z) for z in np.asarray(numbers).reshape(-1)]
+    numbers = [_whole(z, "an atomic number") for z in np.asarray(numbers).reshape(-1)]
     positions = np.asarray(positions, dtype=float).reshape(len(numbers), 3).tolist()
     return numbers, positions
 
@@ -76,7 +90,7 @@ def single_point(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         None if field is None else [float(v) for v in field],
@@ -103,7 +117,7 @@ def gradient(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         None if field is None else [float(v) for v in field],
@@ -130,7 +144,7 @@ def forces(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         None if field is None else [float(v) for v in field],
@@ -170,11 +184,11 @@ def optimize(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         None if field is None else [float(v) for v in field],
-        int(max_steps),
+        _whole(max_steps, "max_steps"),
         None if force_tol is None else float(force_tol),
     )
 
@@ -222,7 +236,7 @@ def orbitals(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         None if field is None else [float(v) for v in field],
@@ -260,7 +274,7 @@ def frequencies(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         None if field is None else [float(v) for v in field],
@@ -289,7 +303,7 @@ def hessian(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         None if field is None else [float(v) for v in field],
@@ -381,11 +395,11 @@ def periodic_single_point(
 
     Notes
     -----
-    **Check ``gamma_margin_bohr`` on a Gamma-point run.** One k-point substitutes
-    ``P(Gamma)`` for ``P(0, T)`` at every image, which is exact only when no image
-    lies inside the exchange range. A cell one Bohr too narrow converges cleanly
-    to an answer wrong by tens of eV. Positive is fine; negative is not. See
-    ``docs/pbc.md``.
+    **Check ``gamma_margin_bohr`` on a Gamma-point run.** One k-point cannot tell the
+    images of an atom apart, so each pair of atoms has its exchange with the nearest
+    image. With a positive margin that is exact. With a negative one a sampling error is
+    left, 0.03 eV for water in a 6.4 A cell and 0.8 eV at 4.2 A: compare with ``kpts``.
+    See ``docs/pbc.md``.
 
     Keys: ``energy_ev``, ``energy_hartree``, ``electronic_ev``, ``core_ev``,
     ``correction_ev``, ``ewald_ev``, ``heat_of_formation_kcal``, ``charges``,
@@ -394,25 +408,15 @@ def periodic_single_point(
     ``rescued_by``, ``charge_swing``.
 
     ``charge_swing`` is how far any atom's electron population moved *during* the
-    iteration, in electrons. Small for a well-behaved SCF. A large value says the density
-    passed through qualitatively different arrangements before settling -- charge
-    sloshing -- and a converged answer reached that way may have landed on a spurious
-    self-consistent branch.
-
-    Rocksalt NaCl is the case that makes this concrete. On a ``2x2x2`` mesh it converges,
-    with ``converged`` true and no error, to a state carrying **-2.10 electrons of charge
-    on the sodium**; every mesh from ``3x3x3`` to ``7x7x7`` puts +0.16 to +0.24 there and
-    agrees on the energy to 0.06 eV. The even mesh swings 1.44 electrons on the way,
-    against 0.29 for the odd one. Nothing in the energy or the residual says the answer is
-    nonsense; this does.
+    iteration, in electrons. A large value says the density passed through very different
+    arrangements before settling, and a second mesh is worth the time.
 
     ``rescued_by`` is ``None`` almost always. It is a sentence when the SCF ran out at
     the settings you asked for and a retry converged it -- currently only ever with Fermi
     smearing, and only kept when the occupations came out integral, which proves the
     smeared answer is the one the strict filling would have reached. **Read it when it is
     set** and corroborate the energy against another k-mesh: a convergence aid can find a
-    different self-consistent solution, and on rocksalt NaCl the difference between two of
-    them is 37 eV.
+    different self-consistent solution.
     """
     numbers, positions = _as_lists(numbers, positions)
     return _native.periodic_single_point(
@@ -420,7 +424,7 @@ def periodic_single_point(
         positions,
         _cell_rows(cell),
         None if pbc is None else [bool(v) for v in np.asarray(pbc).reshape(-1)],
-        None if kpts is None else [int(v) for v in np.asarray(kpts).reshape(-1)],
+        _mesh(kpts),
         charge,
         multiplicity,
         reference,
@@ -466,7 +470,7 @@ def periodic_forces(
         positions,
         _cell_rows(cell),
         None if pbc is None else [bool(v) for v in np.asarray(pbc).reshape(-1)],
-        None if kpts is None else [int(v) for v in np.asarray(kpts).reshape(-1)],
+        _mesh(kpts),
         charge,
         multiplicity,
         reference,
@@ -545,7 +549,7 @@ def phonons(
         reference,
         method,
         None if q is None else [float(v) for v in np.asarray(q).reshape(-1)],
-        None if kpts is None else [int(v) for v in np.asarray(kpts).reshape(-1)],
+        _mesh(kpts),
         float(smearing_ev),
         None if lo_to_direction is None
         else [float(v) for v in np.asarray(lo_to_direction).reshape(-1)],
@@ -584,8 +588,8 @@ def divide_and_conquer(
         pair tables inside the cutoff, a point-charge model outside, so the
         two-electron work grows with the system rather than with its square.
         ``None`` (the default) keeps the exact tables, because the split is not
-        free -- it costs a measured 28 ueV per atom at the usual handover, flat in
-        system size. Molecular runs only: the periodic path takes its long range
+        free -- it costs about 28 ueV per atom at the usual handover in chains of water
+        molecules, flat in system size. Molecular runs only: the periodic path takes its long range
         from the lattice sum, so passing both a cell and a cutoff is refused
         rather than quietly running the unscreened route.
     field : sequence of float, optional
@@ -675,7 +679,7 @@ def divide_and_conquer_optimize(
         smearing_ev,
         long_range_cutoff,
         None if field is None else [float(v) for v in np.asarray(field).reshape(-1)],
-        int(max_steps),
+        _whole(max_steps, "max_steps"),
         float(force_tol),
     )
 
@@ -774,7 +778,7 @@ def born_charges(
         _cell_rows(cell),
         None if pbc is None else [bool(v) for v in np.asarray(pbc).reshape(-1)],
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         bool(enforce),
@@ -826,7 +830,8 @@ def dielectric(
     model*, which is a different claim from agreement with a measurement.
 
     Keys: ``polarizability``, ``epsilon``, ``gamma_margin_bohr``; with
-    ``include_ionic=True`` also ``electronic``, ``ionic`` and ``skipped_modes``.
+    ``include_ionic=True`` also ``epsilon_static``, ``epsilon_electronic``, ``epsilon_ionic`` and
+    ``skipped_modes``.
     """
     numbers, positions = _as_lists(numbers, positions)
     return _native.dielectric(
@@ -835,7 +840,7 @@ def dielectric(
         _cell_rows(cell),
         None if pbc is None else [bool(v) for v in np.asarray(pbc).reshape(-1)],
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         bool(include_ionic),
@@ -886,11 +891,11 @@ def berry_polarization(
         numbers,
         positions,
         _cell_rows(cell),
-        int(strings),
-        None if kpts is None else [int(v) for v in np.asarray(kpts).reshape(-1)],
+        _whole(strings, "strings"),
+        _mesh(kpts),
         None if pbc is None else [bool(v) for v in np.asarray(pbc).reshape(-1)],
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
     )
@@ -933,12 +938,12 @@ def phonon_bands(
         numbers,
         positions,
         _cell_rows(cell),
-        [int(v) for v in np.asarray(supercell).reshape(-1)],
+        _mesh(supercell, "supercell"),
         [[float(c) for c in np.asarray(q, dtype=float).reshape(-1)] for q in path],
-        int(points),
+        _whole(points, "points"),
         None if pbc is None else [bool(v) for v in np.asarray(pbc).reshape(-1)],
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         bool(enforce_asr),
@@ -1006,14 +1011,14 @@ def finite_field(
         positions,
         _cell_rows(cell),
         [float(v) for v in np.asarray(field, dtype=float).reshape(-1)],
-        [int(v) for v in np.asarray(kpts).reshape(-1)],
+        _mesh(kpts),
         None if pbc is None else [bool(v) for v in np.asarray(pbc).reshape(-1)],
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         float(tol),
-        int(max_iter),
+        _whole(max_iter, "max_iter"),
         float(mixing),
     )
 
@@ -1057,7 +1062,7 @@ def molden(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         None if field is None else [float(v) for v in field],
@@ -1091,7 +1096,7 @@ def ir_spectrum(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         None if field is None else [float(v) for v in field],
@@ -1129,7 +1134,7 @@ def dipole(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         None if field is None else [float(v) for v in field],
@@ -1179,9 +1184,9 @@ def dynamical_matrix(
         _cell_rows(cell),
         [float(v) for v in np.asarray(q).reshape(-1)],
         None if pbc is None else [bool(v) for v in np.asarray(pbc).reshape(-1)],
-        None if kpts is None else [int(v) for v in np.asarray(kpts).reshape(-1)],
+        _mesh(kpts),
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         bool(rigid_ion),
@@ -1226,9 +1231,9 @@ def bands(
         _cell_rows(cell),
         [[float(v) for v in np.asarray(point).reshape(-1)] for point in path],
         None if pbc is None else [bool(v) for v in np.asarray(pbc).reshape(-1)],
-        None if kpts is None else [int(v) for v in np.asarray(kpts).reshape(-1)],
+        _mesh(kpts),
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
         float(smearing_ev),
@@ -1271,12 +1276,12 @@ def relax(
         positions,
         _cell_rows(cell),
         None if pbc is None else [bool(v) for v in np.asarray(pbc).reshape(-1)],
-        None if kpts is None else [int(v) for v in np.asarray(kpts).reshape(-1)],
+        _mesh(kpts),
         float(charge),
-        int(multiplicity),
+        _whole(multiplicity, "multiplicity"),
         str(reference),
         str(method),
-        int(max_steps),
+        _whole(max_steps, "max_steps"),
         float(force_tol),
         float(stress_tol),
         bool(fixed_cell),

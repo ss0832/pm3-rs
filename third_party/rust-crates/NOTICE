@@ -22,7 +22,7 @@ they generate code that does.
 changing a dependency; `tests/attribution.rs` fails if this file and the dependency graph
 disagree.
 
-67 crates.
+61 crates.
 
   CRATE                        VERSION      SPDX                                     FILES
   atomic-wait                  1.1.0        BSD-2-Clause                             LICENSE
@@ -54,10 +54,8 @@ disagree.
   gemm-f64                     0.19.0       MIT                                      LICENSE
   generativity                 1.2.1        MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
   heck                         0.5.0        MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
-  indoc                        2.0.7        MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
   libc                         0.2.186      MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
   libm                         0.2.16       MIT                                      LICENSE.txt
-  memoffset                    0.9.1        MIT                                      LICENSE
   nano-gemm                    0.2.2        MIT                                      (manifest grant only)
   nano-gemm-c32                0.2.1        MIT                                      (manifest grant only)
   nano-gemm-c64                0.2.1        MIT                                      (manifest grant only)
@@ -73,11 +71,10 @@ disagree.
   proc-macro2                  1.0.106      MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
   pulp                         0.22.3       MIT                                      LICENSE
   pulp-wasm-simd-flag          0.1.1        MIT                                      (manifest grant only)
-  pyo3                         0.23.5       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
-  pyo3-build-config            0.23.5       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
-  pyo3-ffi                     0.23.5       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
-  pyo3-macros                  0.23.5       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
-  pyo3-macros-backend          0.23.5       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
+  pyo3                         0.30.1       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
+  pyo3-ffi                     0.30.1       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
+  pyo3-macros                  0.30.1       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
+  pyo3-macros-backend          0.30.1       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
   qd                           0.8.0        MIT                                      LICENSE
   quote                        1.0.46       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
   raw-cpuid                    11.6.0       MIT                                      LICENSE.md
@@ -87,11 +84,8 @@ disagree.
   seq-macro                    0.3.6        MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
   spindle                      0.2.6        MIT                                      LICENSE
   syn                          2.0.119      MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
-  target-lexicon               0.12.16      Apache-2.0 WITH LLVM-exception           LICENSE
+  syn                          3.0.10       MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
   unicode-ident                1.0.24       (MIT OR Apache-2.0) AND Unicode-3.0      LICENSE-APACHE, LICENSE-MIT, LICENSE-UNICODE
-  unindent                     0.2.4        MIT OR Apache-2.0                        LICENSE-APACHE, LICENSE-MIT
-  windows-sys                  0.42.0       MIT OR Apache-2.0                        license-apache-2.0, license-mit
-  windows_x86_64_msvc          0.42.2       MIT OR Apache-2.0                        license-apache-2.0, license-mit
 
 
 The following publish no licence file in the crate itself. The manifest's

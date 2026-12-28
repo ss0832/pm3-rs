@@ -10,6 +10,8 @@ pub type Result<T> = std::result::Result<T, Pm3Error>;
 /// non-convergence is reported on the density residual.
 #[derive(Debug)]
 pub enum Pm3Error {
+    /// Stopped from outside through [`crate::interrupt::Token`].
+    Interrupted,
     Io(std::io::Error),
     Parse {
         line: usize,
@@ -49,6 +51,7 @@ pub enum Pm3Error {
 impl fmt::Display for Pm3Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Interrupted => write!(f, "the calculation was interrupted"),
             Self::Io(err) => write!(f, "{err}"),
             Self::Parse { line, message } => write!(f, "parse error at line {line}: {message}"),
             Self::InvalidInput(msg) => write!(f, "{msg}"),

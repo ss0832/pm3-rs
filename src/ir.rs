@@ -54,7 +54,7 @@ use crate::hessian::{
 };
 use crate::linalg::Matrix;
 use crate::params::Pm3Parameters;
-use crate::scf::{run_pm3, Pm3Options, Pm3Result};
+use crate::scf::{Pm3Options, Pm3Result};
 use crate::system::Molecule;
 
 /// Infrared intensity in km/mol from `|∂μ/∂Q|²` in `(e / √amu)²`.
@@ -106,7 +106,7 @@ pub fn dipole_derivatives(
     options: &Pm3Options,
 ) -> Result<Matrix> {
     let tightened = crate::hessian::tighten_scf_for_hessian(options);
-    let scf = run_pm3(molecule, params, &tightened)?;
+    let scf = crate::hessian::run_tightly(molecule, params, &tightened)?;
     dipole_derivatives_at(molecule, params, &tightened, &scf)
 }
 
@@ -170,7 +170,7 @@ pub fn dipole_derivatives_at(
             &basis,
             &core,
             None,
-            crate::hessian::CPHF_ITERATIONS,
+            options.cphf_max_iter,
         )?);
     }
 
@@ -200,7 +200,9 @@ fn unrestricted_derivatives(
 ) -> Result<Matrix> {
     let (n_alpha, n_beta) = (scf.n_occ, scf.n_beta);
     let (vir_a, vir_b) = (basis.nao - n_alpha, basis.nao - n_beta);
-    if vir_a == 0 || vir_b == 0 || n_alpha == 0 || n_beta == 0 {
+    // A channel without occupied or without empty orbitals has nothing to respond with; the other one
+    // still has.
+    if vir_a * n_alpha == 0 && vir_b * n_beta == 0 {
         return Ok(out);
     }
     let energies_beta = scf.mo_energies_beta.as_ref().expect("unrestricted");
@@ -239,7 +241,7 @@ fn unrestricted_derivatives(
             params,
             basis,
             &core,
-            crate::hessian::CPHF_ITERATIONS,
+            options.cphf_max_iter,
         )?);
     }
 
@@ -289,8 +291,17 @@ pub fn ir_spectrum(
 ) -> Result<IrSpectrum> {
     let modes = vibrational_analysis(molecule, params, options, step)?;
     let tightened = crate::hessian::tighten_scf_for_hessian(options);
-    let scf = run_pm3(molecule, params, &tightened)?;
-    let derivatives = dipole_derivatives_at(molecule, params, &tightened, &scf)?;
+    let scf = crate::hessian::run_tightly(molecule, params, &tightened)?;
+    let derivatives = match dipole_derivatives_at(molecule, params, &tightened, &scf) {
+        // A half-filled pair of equal orbitals, as in CH, turns freely about the axis. The response
+        // has no answer for that turn, and does not need one, yet which density it starts from
+        // decides whether it settles.
+        Err(crate::error::Pm3Error::ScfNotConverged { .. }) if scf.unrestricted => {
+            let scf = crate::scf::run_pm3(molecule, params, options)?;
+            dipole_derivatives_at(molecule, params, options, &scf)?
+        }
+        derivatives => derivatives?,
+    };
 
     let masses: Vec<f64> = molecule
         .atoms
@@ -298,7 +309,7 @@ pub fn ir_spectrum(
         .map(|a| params.element(a.z).map(|e| e.mass))
         .collect::<Result<Vec<_>>>()?;
     let ndof = 3 * molecule.atoms.len();
-    let projector = internal_projector(molecule, &masses, &modes.modes);
+    let projector = internal_projector(molecule, options, &masses, &modes.modes);
 
     let mut intensities = vec![0.0; ndof];
     for (mode, slot) in intensities.iter_mut().enumerate() {
@@ -344,12 +355,17 @@ pub fn ir_spectrum(
 /// The subspace itself is [`crate::rigid`]'s, shared with the frequency path rather than built a
 /// second time here. The two carried separate copies of the same Gram–Schmidt, which is how the
 /// massless-site guard came to exist in one of them and not the other.
-fn internal_projector(molecule: &Molecule, masses: &[f64], modes: &Matrix) -> Matrix {
+fn internal_projector(
+    molecule: &Molecule,
+    options: &Pm3Options,
+    masses: &[f64],
+    modes: &Matrix,
+) -> Matrix {
     let positions: Vec<crate::math::Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
     let basis = crate::rigid::rigid_body_basis(
         &positions,
         masses,
-        crate::rigid::RigidMotions::TranslationsAndRotations,
+        crate::rigid::RigidMotions::of_a_molecule(options.field),
     );
     crate::rigid::project_columns(&basis, modes)
 }
@@ -412,7 +428,7 @@ mod tests {
                 let mut delta = [0.0; 3];
                 delta[dof % 3] = sign * step;
                 shifted.atoms[dof / 3].position += Vec3::new(delta[0], delta[1], delta[2]);
-                let scf = run_pm3(&shifted, &params, &options).unwrap();
+                let scf = crate::scf::run_pm3(&shifted, &params, &options).unwrap();
                 let basis = crate::basis::Basis::build(&shifted, &params).unwrap();
                 crate::dipole::dipole_from_density(
                     &shifted,

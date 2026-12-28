@@ -46,6 +46,8 @@ pub struct PairImage {
     pub dvec: Vec3,
     /// `|dvec|` in Bohr.
     pub r: f64,
+    /// The factor on this image's exchange; see [`NeighborList::share_exchange`].
+    pub share: f64,
 }
 
 impl PairImage {
@@ -65,6 +67,22 @@ impl PairImage {
 #[inline]
 fn first_nonzero(t: &[i32; 3]) -> Option<i32> {
     t.iter().copied().find(|v| *v != 0).map(i32::signum)
+}
+
+/// How much further away than the nearest image another one still has a share (Bohr).
+pub const SHARED_WITHIN: f64 = 1.0;
+
+/// The weight of an image `x` further away than the nearest one, before it is normalized, and its
+/// slope. It is flat at both ends: at the many places in a crystal where two images are equally
+/// far, the shares do not change to first or second order in a displacement.
+fn near(x: f64) -> (f64, f64) {
+    let u = x / SHARED_WITHIN;
+    if u >= 1.0 {
+        return (0.0, 0.0);
+    }
+    let u = u.max(0.0);
+    let v = 1.0 - u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+    (v, -30.0 * u * u * (1.0 - u) * (1.0 - u) / SHARED_WITHIN)
 }
 
 /// Neighbour list for one geometry and one cutoff.
@@ -116,6 +134,7 @@ impl NeighborList {
                             t: *t,
                             dvec,
                             r: r2.sqrt(),
+                            share: 1.0,
                         });
                     }
                 });
@@ -135,6 +154,167 @@ impl NeighborList {
             pairs,
             offsets,
         }
+    }
+
+    /// The pairs within `cutoff`, and beyond it those that have a part of an exchange, which
+    /// [`Self::share_exchange`] has handed out. Exchange falls off with the density between two
+    /// atoms and not with an integral, and in a conjugated molecule that takes tens of Bohr. The
+    /// nearest image of a pair is known however far away it is, so nothing has to be cut.
+    pub fn build_with_exchange(molecule: &Molecule, cutoff: f64, sampled: [usize; 3]) -> Self {
+        let mut reach = cutoff;
+        loop {
+            let mut list = Self::build(molecule, reach);
+            if list.holds_every_nearest_image(sampled) {
+                list.share_exchange(sampled);
+                list.retain(|p| p.r <= cutoff || p.share > 0.0);
+                list.cutoff = cutoff;
+                return list;
+            }
+            reach *= 1.4;
+        }
+    }
+
+    /// Whether each image that [`Self::share_exchange`] wants is in the list for certain.
+    fn holds_every_nearest_image(&self, sampled: [usize; 3]) -> bool {
+        let n = sampled.map(|n| n.max(1));
+        let atoms = self.offsets.len() - 1;
+        let cells = n[0] * n[1] * n[2];
+        (0..atoms).all(|a| {
+            let mut found = vec![false; atoms * cells];
+            found[a * cells] = true;
+            for p in self.pairs_of(a) {
+                if p.r + SHARED_WITHIN <= self.cutoff {
+                    let t = [0, 1, 2].map(|i| p.t[i].rem_euclid(n[i] as i32) as usize);
+                    found[p.b * cells + (t[0] * n[1] + t[1]) * n[2] + t[2]] = true;
+                }
+            }
+            found.into_iter().all(|f| f)
+        })
+    }
+
+    fn retain(&mut self, keep: impl Fn(&PairImage) -> bool) {
+        self.pairs.retain(keep);
+        self.offsets.fill(0);
+        for pair in &self.pairs {
+            self.offsets[pair.a + 1] += 1;
+        }
+        for a in 1..self.offsets.len() {
+            self.offsets[a] += self.offsets[a - 1];
+        }
+    }
+
+    /// Hand the exchange of every pair to its nearest image.
+    ///
+    /// A mesh of `sampled` k-points knows the density between two atoms only up to translations by
+    /// that many cells: `P(0, T)` and `P(0, T + N)` are one number, the sum over all the images
+    /// that the mesh cannot tell apart. Charging the exchange of each of them for that number
+    /// counts the bond of two neighbours again wherever a copy of the pair comes into range. For a
+    /// molecule in a cell of 5 Å, sampled at Γ, that was more than 100 eV.
+    ///
+    /// The density belongs to the nearest of these images, because it falls off with the distance.
+    /// Between images at the same distance it is shared evenly, so with a weight `w` on the density
+    /// the exchange gets `w²`. A second image begins to take part when it is no more than
+    /// [`SHARED_WITHIN`] further away than the nearest one, smoothly.
+    pub fn share_exchange(&mut self, sampled: [usize; 3]) {
+        for (members, weights) in self.shared_images(sampled) {
+            for (&k, w) in members.iter().zip(&weights) {
+                self.pairs[k].share = w * w;
+            }
+        }
+    }
+
+    /// The images that one element of a sampled density stands for: positions in [`Self::all`],
+    /// with the weights that they share it by.
+    fn shared_images(&self, sampled: [usize; 3]) -> Vec<(Vec<usize>, Vec<f64>)> {
+        let mut groups: Vec<(Vec<usize>, Vec<f64>)> = Vec::new();
+        for a in 0..self.offsets.len() - 1 {
+            let mut order: Vec<usize> = (self.offsets[a]..self.offsets[a + 1]).collect();
+            let class = |k: usize| {
+                let p = &self.pairs[k];
+                let n = sampled.map(|n| n.max(1) as i32);
+                let t = [0, 1, 2].map(|i| p.t[i].rem_euclid(n[i]));
+                (p.b, t)
+            };
+            order.sort_by_key(|&k| class(k));
+            for members in order.chunk_by(|&i, &j| class(i) == class(j)) {
+                let first = &self.pairs[members[0]];
+                let nearest = if first.b == a && class(members[0]).1 == [0, 0, 0] {
+                    // The atom itself is among the images, and nothing is nearer.
+                    0.0
+                } else {
+                    members
+                        .iter()
+                        .map(|&k| self.pairs[k].r)
+                        .fold(f64::INFINITY, f64::min)
+                };
+                let on: Vec<f64> = members
+                    .iter()
+                    .map(|&k| near(self.pairs[k].r - nearest).0)
+                    .collect();
+                let sum: f64 = on.iter().sum::<f64>().max(f64::MIN_POSITIVE);
+                groups.push((members.to_vec(), on.iter().map(|g| g / sum).collect()));
+            }
+        }
+        groups
+    }
+
+    /// `∂E/∂r` of every pair in [`Self::all`] through the weights of [`Self::share_exchange`] alone,
+    /// where `exchange` is the exchange energy of the pair without its weight.
+    pub fn share_derivative(
+        &self,
+        sampled: [usize; 3],
+        exchange: &dyn Fn(&PairImage) -> f64,
+    ) -> Vec<f64> {
+        let mut out = vec![0.0; self.pairs.len()];
+        for (members, w) in self.shared_images(sampled) {
+            if w.iter().filter(|w| **w > 0.0).count() < 2 {
+                continue;
+            }
+            let r = |i: usize| self.pairs[members[i]].r;
+            let at = (0..members.len())
+                .min_by(|&i, &j| r(i).total_cmp(&r(j)))
+                .expect("two images at least");
+            let e: Vec<f64> = members.iter().map(|&k| exchange(&self.pairs[k])).collect();
+            let sum: f64 = (0..members.len()).map(|i| near(r(i) - r(at)).0).sum();
+            let total: f64 = (0..members.len()).map(|i| e[i] * w[i] * w[i]).sum();
+            for i in 0..members.len() {
+                let slope = 2.0 / sum * (e[i] * w[i] - total) * near(r(i) - r(at)).1;
+                out[members[i]] += slope;
+                out[members[at]] -= slope;
+            }
+        }
+        out
+    }
+
+    /// A bound on what the second derivatives of the weights of [`Self::share_exchange`] add to the
+    /// force constants (eV/Bohr²). Zero where the images that share an exchange are equally far, as
+    /// in a symmetric crystal.
+    pub fn share_curvature(
+        &self,
+        sampled: [usize; 3],
+        exchange: &dyn Fn(&PairImage) -> f64,
+    ) -> f64 {
+        let mut most = 0.0_f64;
+        for (members, w) in self.shared_images(sampled) {
+            if w.iter().filter(|w| **w > 0.0).count() < 2 {
+                continue;
+            }
+            let r = |k: usize| self.pairs[k].r;
+            let nearest = members.iter().map(|&k| r(k)).fold(f64::INFINITY, f64::min);
+            let mut bends = 0.0;
+            for &k in &members {
+                let u = (r(k) - nearest) / SHARED_WITHIN;
+                if u < 1.0 {
+                    let second = 60.0 * u * (1.0 - u) * (1.0 - 2.0 * u);
+                    let first = near(r(k) - nearest).1;
+                    bends += second.abs() + first * first;
+                }
+            }
+            let largest = members.iter().zip(&w).filter(|(_, w)| **w > 0.0);
+            let largest = largest.map(|(&k, _)| exchange(&self.pairs[k]).abs());
+            most = most.max(bends * largest.fold(0.0, f64::max));
+        }
+        most
     }
 
     /// Every ordered pair, in `a`-major order.

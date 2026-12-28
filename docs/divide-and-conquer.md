@@ -251,7 +251,8 @@ The plan's wall-clock target of 1.15 is still not met, and the memory and the
 far-field count it blamed are now linear and 1.58 respectively.
 
 `long_range_cutoff` is `None` by default, because it is not free: the
-Klopman–Ohno switch costs a measured **28 µeV per atom** at a 22 Bohr handover,
+Klopman–Ohno switch costs a measured **28 µeV per atom** at a 22 Bohr handover
+for chains of water molecules (more polar molecules cost more),
 roughly a hundred times the divide-and-conquer truncation error per atom at the
 default buffer. It saturates rather than accumulating — 25.9, 27.2, 27.9 and
 28.2 µeV/atom at 120, 240, 480 and 960 atoms — so it is a fixed price, and

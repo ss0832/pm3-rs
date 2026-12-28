@@ -77,6 +77,13 @@ pub(crate) fn refuse_field(
     molecule: &crate::system::Molecule,
     options: &crate::scf::Pm3Options,
 ) -> crate::error::Result<()> {
+    if options.mmok {
+        return Err(crate::error::Pm3Error::InvalidInput(
+            "the amide correction (+mmok) is not available for a periodic system; use the method \
+             without it"
+                .to_string(),
+        ));
+    }
     if options.field.is_none() {
         return Ok(());
     }

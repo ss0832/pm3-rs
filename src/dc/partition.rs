@@ -71,10 +71,10 @@ pub struct DcOptions {
     /// per site pair rather than hundreds per atom pair.
     ///
     /// The cost is the documented Klopman–Ohno switch (see [`crate::pbc::screen`]): beyond `r`
-    /// the screened form is handed back to its point limit. Measured on water, that is **3 µeV
-    /// per atom at `r = 22`**, flat from 12 to 288 atoms — an intensive error rather than one
-    /// that accumulates. It is roughly ten times the divide-and-conquer truncation error per
-    /// atom at the default buffer, so it is opt-in rather than automatic. Widening `r` shrinks
+    /// the screened form is handed back to its point limit. Measured on chains of water
+    /// molecules, that is about **28 µeV per atom at `r = 22`**, flat from 120 to 960 atoms — an
+    /// intensive error rather than one that accumulates. It is roughly a hundred times the
+    /// divide-and-conquer truncation error per atom at the default buffer, so it is opt-in rather than automatic. Widening `r` shrinks
     /// it as `r⁻³` while the near-field pair count grows as `r³`.
     ///
     /// Refused for molecules containing `Cb`: the capped-bond energy correction is not part of
@@ -91,6 +91,49 @@ impl Default for DcOptions {
             electron_tol: 1.0e-9,
             smearing_ev: 0.1,
             long_range_cutoff: None,
+        }
+    }
+}
+
+/// The shortest [`DcOptions::long_range_cutoff`] (Bohr). A bond is not yet two sets of point charges.
+const SHORTEST_CUTOFF: f64 = 12.0;
+
+impl DcOptions {
+    /// Refuse values that no partitioning could be made with, and those that would quietly give
+    /// another molecule's energy.
+    pub(crate) fn validate(&self) -> Result<()> {
+        let refuse = |what: String| Err(Pm3Error::InvalidInput(what));
+        if !(self.core_radius.is_finite() && self.core_radius > 0.0) {
+            return refuse(format!(
+                "the core radius must be positive, not {} Bohr",
+                self.core_radius
+            ));
+        }
+        if !(self.buffer_radius.is_finite() && self.buffer_radius >= 0.0) {
+            return refuse(format!(
+                "the buffer radius must not be negative ({} Bohr)",
+                self.buffer_radius
+            ));
+        }
+        if !(self.smearing_ev.is_finite() && self.smearing_ev >= 0.0) {
+            return refuse(format!(
+                "the smearing must not be negative ({} eV)",
+                self.smearing_ev
+            ));
+        }
+        if !(self.electron_tol.is_finite() && self.electron_tol > 0.0) {
+            return refuse(format!(
+                "the tolerance on the number of electrons must be positive, not {}",
+                self.electron_tol
+            ));
+        }
+        match self.long_range_cutoff {
+            Some(r) if !r.is_finite() || r < SHORTEST_CUTOFF => refuse(format!(
+                "the long-range cutoff must be at least {SHORTEST_CUTOFF} Bohr ({:.2} Angstrom), \
+                 not {r} Bohr",
+                SHORTEST_CUTOFF * crate::constants::BOHR_TO_ANGSTROM
+            )),
+            _ => Ok(()),
         }
     }
 }
@@ -179,11 +222,13 @@ pub fn partition(molecule: &Molecule, basis: &Basis, options: &DcOptions) -> Res
             "cannot partition an empty molecule".to_string(),
         ));
     }
-    if options.core_radius <= 0.0 || options.buffer_radius < 0.0 {
-        return Err(Pm3Error::InvalidInput(
-            "divide-and-conquer needs a positive core radius and a non-negative buffer".to_string(),
-        ));
-    }
+    options.validate()?;
+    // In a crystal two atoms are as near as their nearest images are.
+    let cell = molecule.cell.filter(|cell| cell.n_periodic() > 0);
+    let apart = |d: Vec3| match cell {
+        Some(cell) => cell.minimum_image(d).norm(),
+        None => d.norm(),
+    };
     let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
     let centroid = positions.iter().fold(Vec3::zero(), |sum, p| sum + *p) * (1.0 / nat as f64);
 
@@ -206,7 +251,7 @@ pub fn partition(molecule: &Molecule, basis: &Basis, options: &DcOptions) -> Res
             if core_of[atom] != usize::MAX {
                 continue;
             }
-            if (positions[atom] - positions[seed]).norm() <= options.core_radius {
+            if apart(positions[atom] - positions[seed]) <= options.core_radius {
                 core_of[atom] = index;
                 core.push(atom);
                 remaining -= 1;
@@ -221,8 +266,8 @@ pub fn partition(molecule: &Molecule, basis: &Basis, options: &DcOptions) -> Res
         if core.len() < options.min_core_atoms && index > 0 {
             let nearest = (0..index)
                 .min_by(|a, b| {
-                    let da = core_distance(&positions, &cores[*a], &core);
-                    let db = core_distance(&positions, &cores[*b], &core);
+                    let da = core_distance(&apart, &positions, &cores[*a], &core);
+                    let db = core_distance(&apart, &positions, &cores[*b], &core);
                     da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .expect("index > 0");
@@ -245,7 +290,7 @@ pub fn partition(molecule: &Molecule, basis: &Basis, options: &DcOptions) -> Res
             }
             let close = core
                 .iter()
-                .any(|c| (positions[atom] - positions[*c]).norm() <= reach);
+                .any(|c| apart(positions[atom] - positions[*c]) <= reach);
             if close {
                 atoms.push(atom);
             }
@@ -276,11 +321,11 @@ pub fn partition(molecule: &Molecule, basis: &Basis, options: &DcOptions) -> Res
 }
 
 /// Closest approach between two groups of atoms.
-fn core_distance(positions: &[Vec3], a: &[usize], b: &[usize]) -> f64 {
+fn core_distance(apart: &dyn Fn(Vec3) -> f64, positions: &[Vec3], a: &[usize], b: &[usize]) -> f64 {
     let mut best = f64::INFINITY;
     for i in a {
         for j in b {
-            best = best.min((positions[*i] - positions[*j]).norm());
+            best = best.min(apart(positions[*i] - positions[*j]));
         }
     }
     best

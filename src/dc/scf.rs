@@ -81,6 +81,8 @@ pub fn run_dc(
         return run_dc_screened(molecule, params, options, dc);
     }
     let basis = Basis::build(molecule, params)?;
+    let counts = electron_counts(molecule, params, options, basis.nao)?;
+    let partitioning = partition(molecule, &basis, dc)?;
     let core = crate::hamiltonian::build_core_limited(
         molecule,
         &basis,
@@ -88,8 +90,6 @@ pub fn run_dc(
         crate::scf::pair_cache_limit(options),
         options.field,
     )?;
-    let counts = electron_counts(molecule, params, options)?;
-    let partitioning = partition(molecule, &basis, dc)?;
 
     // The core Hamiltonian is read onto the pattern once and the dense copy released. Nothing
     // downstream needs it: the Fock build works from the sparse one, the reported energy is a
@@ -108,8 +108,25 @@ pub fn run_dc(
                 molecule, &basis, params, &core, &h_core, &pattern, p_total, p_spin, out,
             )
         };
-    let atomic = crate::pbc::gamma::initial_density(molecule, params, &basis)?;
-    let state = loop_scf(&basis, &partitioning, options, dc, &counts, &atomic, build)?;
+    let whole = || {
+        let s = crate::scf::run_pm3(molecule, params, options)?;
+        Ok((s.density, s.spin_density))
+    };
+    let start = Start {
+        molecule,
+        params,
+        whole: &whole,
+    };
+    let state = lowest(
+        &start,
+        &basis,
+        &partitioning,
+        options,
+        dc,
+        &counts,
+        &h_core,
+        build,
+    )?;
 
     let electronic = 0.5
         * (pattern.dot_sparse(&state.density, &h_core)
@@ -132,7 +149,7 @@ pub fn run_dc(
     };
     let core_ev = crate::repulsion::core_core_energy(molecule, params)?
         + field_nuclear_ev
-        + crate::corrections::correction_energy(molecule, options.variant);
+        + crate::corrections::correction_energy_with_mmok(molecule, options.variant, options.mmok);
     let total_ev = electronic + core_ev;
     let (e_isol, eheat) = isolated_sums(molecule, params)?;
 
@@ -165,14 +182,19 @@ pub fn run_dc_gamma(
     periodic: &PeriodicOptions,
     dc: &DcOptions,
 ) -> Result<DcPeriodicResult> {
+    let molecule = &molecule.folded()?;
     crate::pbc::refuse_field(molecule, options)?;
+    let periodic = &PeriodicOptions {
+        exchange_at_any_distance: false,
+        ..*periodic
+    };
     let cell = molecule.cell.ok_or_else(|| {
         Pm3Error::InvalidInput("a periodic calculation needs a cell on the molecule".to_string())
     })?;
-    let setup = crate::pbc::gamma::build_setup(molecule, params, periodic)?;
     let basis = Basis::build(molecule, params)?;
-    let counts = electron_counts(molecule, params, options)?;
+    let counts = electron_counts(molecule, params, options, basis.nao)?;
     let partitioning = partition(molecule, &basis, dc)?;
+    let setup = crate::pbc::gamma::build_setup(molecule, params, periodic)?;
 
     // The lattice sum's contribution to the Fock matrix depends on the density, so it is rebuilt
     // each iteration exactly as the full periodic SCF does. Divide-and-conquer changes how the
@@ -203,8 +225,25 @@ pub fn run_dc_gamma(
             crate::pbc::gamma::add_site_potential_sparse(&setup, &pattern, out, &electrons);
             Ok(())
         };
-    let atomic = crate::pbc::gamma::initial_density(molecule, params, &basis)?;
-    let state = loop_scf(&basis, &partitioning, options, dc, &counts, &atomic, build)?;
+    let whole = || {
+        let s = crate::pbc::gamma::run_gamma(molecule, params, options, periodic)?;
+        Ok((s.density, s.spin_density))
+    };
+    let start = Start {
+        molecule,
+        params,
+        whole: &whole,
+    };
+    let state = lowest(
+        &start,
+        &basis,
+        &partitioning,
+        options,
+        dc,
+        &counts,
+        &h_core,
+        build,
+    )?;
 
     // One more lattice sum at the converged density, for the reported Ewald energy.
     let electron_ewald_ev = {
@@ -315,9 +354,18 @@ fn run_dc_screened(
             off: cutoff,
         },
         short_range_cutoff: cutoff.max(crate::pbc::gamma::DEFAULT_SHORT_RANGE_CUTOFF),
+        exchange_at_any_distance: false,
         ..PeriodicOptions::default()
     };
-    let result = run_dc_gamma(&isolated, params, options, &periodic, dc)?;
+    // The amide correction is one of a molecule, and this is one.
+    let mmok_ev =
+        crate::corrections::correction_energy_with_mmok(molecule, options.variant, options.mmok)
+            - crate::corrections::correction_energy(molecule, options.variant);
+    let without = Pm3Options {
+        mmok: false,
+        ..options.clone()
+    };
+    let result = run_dc_gamma(&isolated, params, &without, &periodic, dc)?;
 
     Ok(DcResult {
         density: result.density,
@@ -326,9 +374,10 @@ fn run_dc_screened(
         electronic_ev: result.electronic_ev,
         // The molecular path's `core_ev` is the core–core repulsion plus the classical
         // corrections; the periodic one reports them separately.
-        core_ev: result.core_ev + result.correction_ev,
-        total_ev: result.total_ev,
-        heat_of_formation_kcal: result.heat_of_formation_kcal,
+        core_ev: result.core_ev + result.correction_ev + mmok_ev,
+        total_ev: result.total_ev + mmok_ev,
+        heat_of_formation_kcal: result.heat_of_formation_kcal
+            + mmok_ev * crate::constants::EV_TO_KCAL,
         charges: result.charges,
         fermi_ev: result.fermi_ev,
         fermi_beta_ev: result.fermi_beta_ev,
@@ -351,41 +400,25 @@ fn electron_counts(
     molecule: &Molecule,
     params: &Pm3Parameters,
     options: &Pm3Options,
+    nao: usize,
 ) -> Result<Counts> {
-    let charge = if options.charge != 0.0 {
-        options.charge
-    } else {
-        molecule.charge
-    };
-    let multiplicity = options.multiplicity.max(molecule.multiplicity).max(1);
-    let mut n_elec = 0.0;
-    for atom in &molecule.atoms {
-        n_elec += params.element(atom.z)?.core_charge;
-    }
-    n_elec -= charge;
-    let n_unpaired = (multiplicity - 1) as f64;
-    if n_elec < n_unpaired || n_elec < 0.0 {
-        return Err(Pm3Error::InvalidInput(format!(
-            "electron count {n_elec} is incompatible with multiplicity {multiplicity}"
-        )));
-    }
-    let n_alpha = 0.5 * (n_elec + n_unpaired);
-    let n_beta = 0.5 * (n_elec - n_unpaired);
+    let (charge, multiplicity) = crate::scf::charge_and_multiplicity(molecule, options)?;
+    crate::scf::check_options(options)?;
+    let (n_alpha, n_beta) =
+        crate::scf::count_electrons(molecule, params, nao, charge, multiplicity)?;
     let unrestricted = match options.reference {
         Reference::Auto => n_alpha != n_beta,
         Reference::Uhf => true,
-        Reference::Rhf => {
-            if n_alpha != n_beta {
-                return Err(Pm3Error::InvalidInput(
-                    "RHF requested for an open-shell system".to_string(),
-                ));
-            }
-            false
+        Reference::Rhf if n_alpha != n_beta => {
+            return Err(Pm3Error::InvalidInput(
+                "RHF requested for an open-shell system".to_string(),
+            ));
         }
+        Reference::Rhf => false,
     };
     Ok(Counts {
-        n_alpha,
-        n_beta,
+        n_alpha: n_alpha as f64,
+        n_beta: n_beta as f64,
         unrestricted,
     })
 }
@@ -398,8 +431,114 @@ struct DcState {
     fock_beta: SparseMatrix,
     fermi_alpha: f64,
     fermi_beta: f64,
+    /// Electronic energy less the entropy of the broadened occupations (eV).
+    free_energy: f64,
+    /// Between the highest filled and the lowest empty orbital of any core (eV).
+    gap: f64,
     iterations: usize,
     converged: bool,
+}
+
+/// What the search for the lowest state starts from.
+struct Start<'a> {
+    molecule: &'a Molecule,
+    params: &'a Pm3Parameters,
+    /// The density and the spin density of the same system without the partitioning.
+    whole: &'a dyn Fn() -> Result<(Matrix, Option<Matrix>)>,
+}
+
+/// A system of this many orbitals or fewer is solved as a whole to find its lowest state; that takes
+/// no longer than one partitioned run does.
+const SOLVED_WHOLE: usize = 400;
+
+/// The self-consistent state of the lowest free energy that a few starts lead to.
+///
+/// The iteration keeps whatever state its start is nearest to, just as the molecular one does: from
+/// separate atoms every third diatomic radical ended 1 to 5 eV above its ground state. So a system
+/// with an open shell or a narrow gap is started again: from its ground state without the
+/// partitioning if it is small, and otherwise from the orbitals of the bare cores, from a density
+/// with the α and β spins apart and from scrambled atoms.
+#[allow(clippy::too_many_arguments)]
+fn lowest<F>(
+    start: &Start,
+    basis: &Basis,
+    partitioning: &Partition,
+    options: &Pm3Options,
+    dc: &DcOptions,
+    counts: &Counts,
+    h_core: &SparseMatrix,
+    build_fock: F,
+) -> Result<DcState>
+where
+    F: Fn(&SparseMatrix, &SparseMatrix, &mut SparseMatrix) -> Result<()>,
+{
+    let pattern = DensityPattern::from_partition(partitioning, basis.nao);
+    let n_elec = counts.n_alpha + counts.n_beta;
+    let share = |n: f64| if n_elec > 0.0 { n / n_elec } else { 0.5 };
+    let split = |p: &Matrix| -> [SparseMatrix; 2] {
+        [counts.n_alpha, counts.n_beta].map(|n| pattern.read_dense(&scaled(p, share(n))))
+    };
+    let run = |p: [SparseMatrix; 2]| {
+        loop_scf(
+            basis,
+            partitioning,
+            options,
+            dc,
+            counts,
+            p,
+            h_core,
+            &build_fock,
+        )
+    };
+    let atoms = crate::pbc::gamma::initial_density(start.molecule, start.params, basis)?;
+    let first = run(split(&atoms));
+    let alone = match &first {
+        Ok(s) => counts.n_alpha == counts.n_beta && s.gap > crate::scf_engine::SEARCH_GAP,
+        Err(Pm3Error::ScfNotConverged { .. }) => false,
+        Err(_) => return first,
+    };
+    if alone || options.stability == crate::scf::ScfStability::Off {
+        return first;
+    }
+    let mut starts: Vec<[SparseMatrix; 2]> = Vec::new();
+    if basis.nao <= SOLVED_WHOLE {
+        // Without a ground state of the whole there is nothing to start from, and no harm done.
+        if let Ok((total, spin)) = (start.whole)() {
+            let spin = spin.unwrap_or_else(|| Matrix::zeros(basis.nao, basis.nao));
+            starts.push([0.5, -0.5].map(|sign| {
+                let mut p = scaled(&total, 0.5);
+                for (x, s) in p.as_mut_slice().iter_mut().zip(spin.as_slice()) {
+                    *x += sign * s;
+                }
+                pattern.read_dense(&p)
+            }));
+        }
+    } else {
+        let mut bare = [pattern.zeros(), pattern.zeros()];
+        for (p, n) in bare.iter_mut().zip([counts.n_alpha, counts.n_beta]) {
+            solve_channel(h_core, partitioning, n, dc, &pattern, p)?;
+        }
+        starts.push(bare);
+        let scrambler = crate::scramble::Scrambler::new(start.molecule, basis, start.params);
+        for seed in 0..2 {
+            let spins = [counts.n_alpha, counts.n_beta].map(|n| scaled(&atoms, share(n)));
+            let mut p = scrambler.scrambled(&spins, seed, 0.3);
+            if !counts.unrestricted {
+                p[1] = p[0].clone();
+            }
+            starts.push([pattern.read_dense(&p[0]), pattern.read_dense(&p[1])]);
+        }
+    }
+    let mut best = first;
+    for p in starts {
+        match (run(p), &best) {
+            (Err(Pm3Error::ScfNotConverged { .. }), _) => {}
+            (Err(e), _) => return Err(e),
+            (Ok(s), Ok(b)) if s.free_energy > b.free_energy - 1.0e-6 => {}
+            (Ok(s), _) => best = Ok(s),
+        }
+    }
+    best
 }
 
 /// The SCF loop, with the Fock build supplied by the caller.
@@ -409,31 +548,19 @@ fn loop_scf<F>(
     options: &Pm3Options,
     dc: &DcOptions,
     counts: &Counts,
-    atomic: &Matrix,
+    [mut alpha, mut beta]: [SparseMatrix; 2],
+    h_core: &SparseMatrix,
     build_fock: F,
 ) -> Result<DcState>
 where
     F: Fn(&SparseMatrix, &SparseMatrix, &mut SparseMatrix) -> Result<()>,
 {
     let nao = basis.nao;
-    let total_electrons = counts.n_alpha + counts.n_beta;
-    let share = |electrons: f64| {
-        if total_electrons > 0.0 {
-            electrons / total_electrons
-        } else {
-            0.5
-        }
-    };
     // DIIS sees only the entries the partitioning can populate. Everything else is
     // structurally zero in both the current and the fresh density, so it contributes nothing
     // to the extrapolation and nothing to the residual — it only costs memory traffic, and at
     // a thousand atoms it costs most of the iteration. See [`DensityPattern`].
     let pattern = DensityPattern::from_partition(partitioning, nao);
-    // The starting guess arrives dense and is read onto the pattern once. Nothing after this
-    // point holds an `nao × nao` array until the results are handed back.
-    let mut alpha = pattern.read_dense(&scaled(atomic, share(counts.n_alpha)));
-    let mut beta = pattern.read_dense(&scaled(atomic, share(counts.n_beta)));
-
     let damping = if options.damping > 0.0 {
         options.damping.clamp(0.0, 0.95)
     } else {
@@ -466,7 +593,11 @@ where
 
     let profile = std::env::var("PM3_DC_PROFILE").is_ok();
     let (mut t_fock, mut t_solve, mut t_rest) = (0.0, 0.0, 0.0);
+    let stop = crate::interrupt::Token::current();
+    let mut last_change = f64::INFINITY;
+    let mut levels = [Levels::default(); 2];
     for iteration in 1..=options.max_scf {
+        stop.check()?;
         iterations = iteration;
         let mut clock = std::time::Instant::now();
         pattern.add_sparse(&alpha, &beta, &mut p_total);
@@ -482,7 +613,7 @@ where
 
         t_fock += clock.elapsed().as_secs_f64();
         clock = std::time::Instant::now();
-        let mu_alpha = solve_channel(
+        let solved_alpha = solve_channel(
             &fock_alpha,
             partitioning,
             counts.n_alpha,
@@ -490,7 +621,7 @@ where
             &pattern,
             &mut fresh_alpha,
         )?;
-        let mu_beta = if counts.unrestricted {
+        let solved_beta = if counts.unrestricted {
             solve_channel(
                 &fock_beta,
                 partitioning,
@@ -500,10 +631,11 @@ where
                 &mut fresh_beta,
             )?
         } else {
-            mu_alpha
+            solved_alpha
         };
-        fermi_alpha = mu_alpha;
-        fermi_beta = mu_beta;
+        fermi_alpha = solved_alpha.fermi;
+        fermi_beta = solved_beta.fermi;
+        levels = [solved_alpha, solved_beta];
 
         t_solve += clock.elapsed().as_secs_f64();
         clock = std::time::Instant::now();
@@ -541,6 +673,7 @@ where
             break;
         }
         last_energy = electronic;
+        last_change = change;
     }
     if profile {
         eprintln!(
@@ -552,7 +685,7 @@ where
     if !converged {
         return Err(Pm3Error::ScfNotConverged {
             iterations,
-            error: f64::NAN,
+            error: last_change,
             diagnosis: None,
         });
     }
@@ -568,6 +701,13 @@ where
         fock_beta = fock_alpha.clone();
     }
 
+    let entropy: f64 = levels.iter().map(|l| l.entropy).sum();
+    let free_energy = 0.5
+        * (pattern.dot_sparse(&sparse_density, h_core)
+            + pattern.dot_sparse(&alpha, &fock_alpha)
+            + pattern.dot_sparse(&beta, &fock_beta))
+        - dc.smearing_ev * entropy;
+
     // Handed back on the pattern. The callers densify exactly what their public result holds and
     // nothing else — the energies contract sparsely, the charges read a diagonal, and only the
     // density a caller asked for becomes an `nao × nao` array.
@@ -579,9 +719,20 @@ where
         fock_beta,
         fermi_alpha,
         fermi_beta,
+        free_energy,
+        gap: levels[0].gap.min(levels[1].gap),
         iterations,
         converged,
     })
+}
+
+/// What one spin channel's orbitals say besides the density.
+#[derive(Clone, Copy, Debug, Default)]
+struct Levels {
+    fermi: f64,
+    /// In units of the Boltzmann constant.
+    entropy: f64,
+    gap: f64,
 }
 
 /// One spin channel: diagonalize every subsystem, then bisect the chemical potential until the
@@ -597,7 +748,7 @@ fn solve_channel(
     dc: &DcOptions,
     pattern: &DensityPattern,
     density: &mut SparseMatrix,
-) -> Result<f64> {
+) -> Result<Levels> {
     // Each subsystem is diagonalized once; only the occupation depends on `μ`, so the bisection
     // reuses the eigenpairs rather than re-solving. This is what keeps the bisection free.
     //
@@ -658,12 +809,38 @@ fn solve_channel(
         }
     }
     let mu = 0.5 * (low + high);
+    let held = electrons_at(mu);
+    if (held - target).abs() > 1.0e-3 {
+        return Err(Pm3Error::InvalidInput(format!(
+            "no chemical potential gives {target} electrons ({held:.3} at {mu:.3} eV): the frontier \
+             level is partly filled, and the smearing of {} eV is too small for that",
+            dc.smearing_ev
+        )));
+    }
+    let mut levels = Levels {
+        fermi: mu,
+        ..Levels::default()
+    };
+    let (mut homo, mut lumo) = (f64::NEG_INFINITY, f64::INFINITY);
 
     density.fill(0.0);
     for (subsystem, (energies, vectors)) in partitioning.subsystems.iter().zip(&solved) {
         let n = subsystem.n_orbitals();
         for (index, energy) in energies.iter().enumerate() {
             let f = fermi_dirac(*energy, mu, dc.smearing_ev);
+            let in_core: f64 = (0..n)
+                .filter(|&i| subsystem.in_core[i])
+                .map(|i| vectors[(i, index)] * vectors[(i, index)])
+                .sum();
+            if f > 0.0 && f < 1.0 {
+                levels.entropy -= in_core * (f * f.ln() + (1.0 - f) * (1.0 - f).ln());
+            }
+            // An orbital of the buffer's edge is one of a cut bond and says nothing about the gap.
+            if in_core > 0.05 && *energy <= mu {
+                homo = homo.max(*energy);
+            } else if in_core > 0.05 {
+                lumo = lumo.min(*energy);
+            }
             if f <= 1.0e-14 {
                 continue;
             }
@@ -687,7 +864,8 @@ fn solve_channel(
             }
         }
     }
-    Ok(mu)
+    levels.gap = lumo - homo;
+    Ok(levels)
 }
 
 /// A bracket for the chemical potential that is guaranteed to contain the answer.

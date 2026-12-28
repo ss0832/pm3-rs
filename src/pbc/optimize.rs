@@ -42,7 +42,7 @@ use crate::error::{Pm3Error, Result};
 use crate::math::{Mat3, Vec3};
 use crate::params::Pm3Parameters;
 use crate::pbc::gamma::PeriodicOptions;
-use crate::pbc::gradient::{periodic_gradient, PeriodicGradient};
+use crate::pbc::gradient::{periodic_gradient, periodic_gradient_near, PeriodicGradient};
 use crate::scf::Pm3Options;
 use crate::system::Molecule;
 
@@ -136,7 +136,7 @@ pub fn relax(
     let mut s_history: Vec<Vec<f64>> = Vec::new();
     let mut y_history: Vec<Vec<f64>> = Vec::new();
     let mut rho_history: Vec<f64> = Vec::new();
-    let mut converged = is_converged(&evaluation, opt, variable_cell);
+    let mut converged = is_converged(&evaluation, &current, opt, variable_cell);
     let mut iterations = 0;
 
     for iteration in 0..opt.max_iter {
@@ -180,11 +180,16 @@ pub fn relax(
 
         // Backtracking Armijo line search on the objective.
         let slope = dot(&g, &direction);
-        let mut step = 1.0;
+        let mut step = longest_step(&direction, nat, length_scale);
         let mut accepted = None;
         loop {
             let trial = apply_step(&current, &direction, step, nat, variable_cell, length_scale);
-            if let Ok(trial_gradient) = periodic_gradient(&trial, params, options, periodic) {
+            let near = Some(&evaluation.scf);
+            let tried = periodic_gradient_near(&trial, params, options, periodic, near);
+            if let Err(Pm3Error::Interrupted) = tried {
+                return Err(Pm3Error::Interrupted);
+            }
+            if let Ok(trial_gradient) = tried {
                 let trial_value = objective(&trial_gradient, opt.pressure, &trial);
                 if trial_value <= value + 1.0e-4 * step * slope {
                     accepted = Some((trial, trial_gradient, trial_value, step));
@@ -226,7 +231,7 @@ pub fn relax(
         evaluation = next_gradient;
         g = next_g;
         value = next_value;
-        converged = is_converged(&evaluation, opt, variable_cell);
+        converged = is_converged(&evaluation, &current, opt, variable_cell);
     }
 
     Ok(PeriodicOptResult {
@@ -235,6 +240,20 @@ pub fn relax(
         converged,
         iterations,
     })
+}
+
+/// No atom moves further than this in one step (Bohr).
+const LONGEST_MOVE: f64 = 0.4;
+/// And no lattice vector changes by more than this part of its length.
+const LARGEST_STRAIN: f64 = 0.05;
+
+/// The part of `direction` that keeps to the two limits. The curvature of the first steps is a guess,
+/// and a cell pressed together to half its size does not come back.
+fn longest_step(direction: &[f64], nat: usize, length_scale: f64) -> f64 {
+    let largest = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let (atoms, strain) = direction.split_at(3 * nat);
+    let moves = (LONGEST_MOVE / largest(atoms).max(1.0e-300)).min(1.0);
+    moves.min(LARGEST_STRAIN * length_scale / largest(strain).max(1.0e-300))
 }
 
 /// `E + P V`, the quantity actually minimized.
@@ -263,15 +282,13 @@ fn pack_gradient(
             .virial
             .expect("variable-cell relaxation is restricted to 3D, where the virial exists");
         let volume = molecule.cell.map_or(1.0, |c| c.measure());
+        let along = periodic_directions(molecule);
         for beta in 0..3 {
             for alpha in 0..3 {
                 // ∂(E + PV)/∂ε_αβ = virial_αβ + P V δ_αβ, then divided by the metric because the
-                // variable is `u = L·ε` rather than `ε` itself.
-                let pressure_term = if alpha == beta {
-                    pressure * volume
-                } else {
-                    0.0
-                };
+                // variable is `u = L·ε` rather than `ε` itself. `V` is the area of a slab and the
+                // length of a chain, which only a strain along them changes.
+                let pressure_term = pressure * volume * along.col[beta].get(alpha);
                 out.push((virial.col[beta].get(alpha) + pressure_term) / length_scale);
             }
         }
@@ -323,6 +340,7 @@ fn apply_step(
 
 fn is_converged(
     evaluation: &PeriodicGradient,
+    molecule: &Molecule,
     opt: &PeriodicOptOptions,
     variable_cell: bool,
 ) -> bool {
@@ -332,10 +350,11 @@ fn is_converged(
     if !variable_cell {
         return true;
     }
+    let along = periodic_directions(molecule);
     match evaluation.stress {
         Some(stress) => (0..3).all(|beta| {
             (0..3).all(|alpha| {
-                (stress.col[beta].get(alpha) + opt.pressure * indicator(alpha, beta)).abs()
+                (stress.col[beta].get(alpha) + opt.pressure * along.col[beta].get(alpha)).abs()
                     < opt.stress_tol
             })
         }),
@@ -343,13 +362,16 @@ fn is_converged(
     }
 }
 
-#[inline]
-fn indicator(alpha: usize, beta: usize) -> f64 {
-    if alpha == beta {
-        1.0
-    } else {
-        0.0
-    }
+/// The unit matrix on the space that the lattice vectors span, and zero beside it.
+fn periodic_directions(molecule: &Molecule) -> Mat3 {
+    let identity = Mat3::from_columns(
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    molecule.cell.map_or(identity, |cell| {
+        crate::pbc::gradient::project_onto_periodic(&identity, &cell)
+    })
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {

@@ -25,7 +25,7 @@ use crate::linalg::Matrix;
 use crate::math::Vec3;
 use crate::params::Pm3Parameters;
 use crate::repulsion::core_core_energy;
-use crate::scf::{run_pm3, Pm3Options, Pm3Result};
+use crate::scf::{run_pm3, run_pm3_near, Pm3Options, Pm3Result};
 use crate::system::Molecule;
 
 /// Electronic energy (eV) at a **fixed density** matrix (no SCF, no core-core term).
@@ -59,64 +59,17 @@ pub fn energy_at_fixed_density(
     )
 }
 
-/// Hellmann–Feynman nuclear gradient. `step` is the displacement in Bohr (default 5e-4).
+/// The analytic nuclear gradient: [`closed_form_gradient`] under its older name.
+///
+/// `step` was the displacement of the finite differences that this function used to take at a fixed
+/// density. Nothing is displaced any more, and it has no effect.
 pub fn analytic_gradient(
     molecule: &Molecule,
     params: &Pm3Parameters,
     options: &Pm3Options,
-    step: f64,
+    _step: f64,
 ) -> Result<GradientResult> {
-    use rayon::prelude::*;
-
-    let scf = run_pm3(molecule, params, options)?;
-    let energy_ev = scf.total_ev;
-    let nat = molecule.atoms.len();
-    let density = scf.density.clone();
-
-    // Core-core repulsion: exact closed-form derivative.
-    let mut gradient = crate::repulsion::core_core_gradient(molecule, params)?;
-
-    // Electronic term: Hellmann-Feynman (fixed converged density) central difference of the
-    // electronic energy only — the 3N components are independent, so run them on rayon.
-    let comps: Vec<(usize, usize)> = (0..nat).flat_map(|a| (0..3).map(move |k| (a, k))).collect();
-    let electronic: Vec<(usize, usize, f64)> = comps
-        .par_iter()
-        .map(|&(a, k)| -> Result<(usize, usize, f64)> {
-            let mut plus = molecule.clone();
-            let mut minus = molecule.clone();
-            displace(&mut plus.atoms[a].position, k, step);
-            displace(&mut minus.atoms[a].position, k, -step);
-            let ep = electronic_energy_at_fixed_density(&plus, params, &density)?;
-            let em = electronic_energy_at_fixed_density(&minus, params, &density)?;
-            Ok((a, k, (ep - em) / (2.0 * step)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    for (a, k, g) in electronic {
-        match k {
-            0 => gradient[a].x += g,
-            1 => gradient[a].y += g,
-            _ => gradient[a].z += g,
-        }
-    }
-
-    // The field's own term. `electronic_energy_at_fixed_density` builds its core Hamiltonian
-    // without a field — deliberately, that being also the skeleton path — so displacing an atom
-    // above never moved `−f·r`, and the whole of `−q_A f` would be missing here while
-    // [`closed_form_gradient`] beside it had it.
-    add_field_gradient(options, &scf, &mut gradient);
-
-    let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
-    let max_gradient = gradient
-        .iter()
-        .flat_map(|g| g.to_array())
-        .fold(0.0_f64, |m, v| m.max(v.abs()));
-    Ok(GradientResult {
-        scf,
-        energy_ev,
-        gradient,
-        forces,
-        max_gradient,
-    })
+    closed_form_gradient(molecule, params, options)
 }
 
 #[derive(Clone, Debug)]
@@ -145,7 +98,9 @@ pub fn numerical_gradient(
     let nat = molecule.atoms.len();
     let mut gradient = vec![Vec3::zero(); nat];
 
-    let energy_at = |m: &Molecule| -> Result<f64> { Ok(run_pm3(m, params, options)?.total_ev) };
+    let energy_at = |m: &Molecule| -> Result<f64> {
+        Ok(run_pm3_near(m, params, options, Some(&scf))?.total_ev)
+    };
 
     for (a, atom_gradient) in gradient.iter_mut().enumerate() {
         for k in 0..3 {
@@ -180,6 +135,19 @@ pub fn numerical_gradient(
 /// `n ≤ 3`), and the core-core term are all exact forward-mode AD — no SCF re-runs and no
 /// finite differences. (Heavy elements, `n ≥ 4`, keep a tight 1-D radial overlap difference.)
 /// Falls back to the fixed-density gradient for open-shell (UHF) systems.
+/// The energy of a molecule with a capped bond is not stationary in the density (see
+/// [`crate::hamiltonian::capped_bond_energy_correction`]), so there is no force of the usual kind.
+pub(crate) fn refuse_capped_bond(molecule: &Molecule) -> Result<()> {
+    if molecule.atoms.iter().any(|a| a.z == 102) {
+        return Err(crate::error::Pm3Error::InvalidInput(
+            "a molecule with the capped-bond atom Cb has an energy but no forces: its energy is \
+             not stationary in the density. Cap the bond with a hydrogen for an optimization"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether any atom in the molecule carries valence d orbitals.
 pub(crate) fn has_d_atom(molecule: &Molecule, params: &Pm3Parameters) -> Result<bool> {
     for atom in &molecule.atoms {
@@ -203,13 +171,29 @@ pub fn closed_form_gradient(
     params: &Pm3Parameters,
     options: &Pm3Options,
 ) -> Result<GradientResult> {
+    closed_form_gradient_near(molecule, params, options, None)
+}
+
+/// [`closed_form_gradient`] in the electronic state of `near`, a result at a geometry close by.
+pub(crate) fn closed_form_gradient_near(
+    molecule: &Molecule,
+    params: &Pm3Parameters,
+    options: &Pm3Options,
+    near: Option<&crate::scf::Pm3Result>,
+) -> Result<GradientResult> {
+    refuse_capped_bond(molecule)?;
     if !crate::frame::needs_generic_frame(molecule, params)? {
-        return closed_form_gradient_core(molecule, params, options);
+        return closed_form_gradient_core(molecule, params, options, near);
     }
     match crate::frame::pick_generic_frame(molecule, params)? {
         Some(r0) => {
             let rotated = crate::frame::rotate_molecule(molecule, &r0);
-            let mut res = closed_form_gradient_core(&rotated, params, options)?;
+            // The field turns with the molecule.
+            let turned = Pm3Options {
+                field: options.field.map(|f| crate::frame::rot_apply(&r0, f)),
+                ..options.clone()
+            };
+            let mut res = closed_form_gradient_core(&rotated, params, &turned, None)?;
             // Rotate the per-atom gradient/forces back to the input frame.
             res.gradient = crate::frame::back_rotate_gradient(&res.gradient, &r0);
             res.forces = res.gradient.iter().map(|g| *g * -1.0).collect();
@@ -222,7 +206,7 @@ pub fn closed_form_gradient(
             // reading `res.scf` (density, MOs) get the original frame. Integral *values* are
             // exact at any orientation (only their derivatives needed the rotated frame), so this
             // SCF is correct; the extra solve only runs for the rare on-axis d/sparkle case.
-            res.scf = run_pm3(molecule, params, options)?;
+            res.scf = run_pm3_near(molecule, params, options, near)?;
             res.energy_ev = res.scf.total_ev;
             Ok(res)
         }
@@ -236,8 +220,9 @@ fn closed_form_gradient_core(
     molecule: &Molecule,
     params: &Pm3Parameters,
     options: &Pm3Options,
+    near: Option<&crate::scf::Pm3Result>,
 ) -> Result<GradientResult> {
-    let scf = run_pm3(molecule, params, options)?;
+    let scf = run_pm3_near(molecule, params, options, near)?;
     if scf.unrestricted {
         // Open-shell: spin-resolved closed-form fixed-density (Hellmann–Feynman) gradient.
         let energy_ev = scf.total_ev;

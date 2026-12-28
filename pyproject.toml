@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pm3-rs-python"
-version = "0.2.5"
+version = "1.0.0"
 description = "PM3 semiempirical method with periodic boundary conditions, divide-and-conquer, a Python-native API and an ASE calculator"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -42,7 +42,6 @@ keywords = [
     "mopac",
     "ase",
     "periodic-boundary-conditions",
-    "dft",
 ]
 
 classifiers = [
@@ -64,8 +63,8 @@ classifiers = [
 
 [project.scripts]
 # The same command the standalone Rust executable provides: `python/pm3_rs/cli.py` hands
-# `sys.argv` to the compiled implementation rather than reimplementing it, so `pip install`
-# and `cargo install` put the identical interface on the path.
+# `sys.argv` to the compiled implementation rather than reimplementing it, so both
+# are the same interface.
 pm3-rs = "pm3_rs.cli:main"
 
 [project.urls]

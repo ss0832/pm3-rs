@@ -104,39 +104,10 @@ fn polarizability_and_dielectric(
         Pm3Error::InvalidInput("a polarizability needs a periodic cell".to_string())
     })?;
     let response = crate::pbc::dfpt::field_response(molecule, params, options, periodic)?;
-    let basis = &response.basis;
-
-    // The same diagnostic switch `pbc::born` carries, and for the same reason: it drops the
-    // intra-atomic `s`–`p` moment, which is exactly what the Berry-phase route omits by placing
-    // every orbital at its atom's centre. `tests/pbc_finite_field.rs` uses it to establish that
-    // the two routes differ by that term and by nothing else. Read once, not three loops deep.
-    let with_dd = std::env::var("PM3_BORN_NO_DD").is_err();
-
     let mut alpha = [[0.0_f64; 3]; 3];
     for beta in 0..3 {
-        let delta = &response.delta[beta];
         for alpha_index in 0..3 {
-            let mut total = 0.0;
-            for (b, atom) in molecule.atoms.iter().enumerate() {
-                let offset = basis.atom_offset[b];
-                let norb = basis.atom_norb[b];
-                if norb == 0 {
-                    continue;
-                }
-                // Charge transfer: `∂Q_b = −∂p_b`, the same sign as the Born charges.
-                let population: f64 = (0..norb)
-                    .map(|mu| delta[(offset + mu, offset + mu)].re)
-                    .sum();
-                total += -population * atom.position.to_array()[alpha_index];
-
-                // The on-site `sp` hybridization moment, carried as `−Tr[P M]`.
-                let element = params.element(atom.z)?;
-                if element.has_p() && with_dd {
-                    let p = offset + alpha_index + 1;
-                    total += -2.0 * element.dd * delta[(offset, p)].re;
-                }
-            }
-            alpha[alpha_index][beta] = total;
+            alpha[alpha_index][beta] = response.dipole[beta][alpha_index];
         }
     }
 
@@ -197,7 +168,7 @@ fn polarizability_and_dielectric(
 /// Three skipped modes is the acoustic branch. **A fourth is a real imaginary mode**, and the
 /// first thing to check is not the geometry but the Γ-point margin: `examples/soft_mode_floor.rs`
 /// finds one at `−1.14e-1` for water in a box a hair *under* 14 Bohr and none at all a hair over,
-/// because [`crate::pbc::gamma::DEFAULT_SHORT_RANGE_CUTOFF`] is exactly 14 Bohr and below it the
+/// because [`crate::pbc::gamma::RESOLVED_BY_GAMMA`] is exactly 14 Bohr and below it the
 /// SCF converges cleanly to a well-defined wrong answer — 35 eV away from the one just across the
 /// boundary. A response built on that ground state inherits the error with no other symptom. Check
 /// the margin, then relax the structure.

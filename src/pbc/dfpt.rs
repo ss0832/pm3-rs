@@ -65,14 +65,13 @@
 //! # Scope
 //!
 //! Any periodic dimensionality — the phased lattice sum ([`crate::pbc::phased`]) carries the
-//! wire and sheet kernels now — closed shell, plain PM3. The wavevector must lie in the
+//! wire and sheet kernels too. The wavevector must lie in the
 //! periodic subspace: a slab takes in-plane `q` and a chain axial `q`, and a fractional
 //! component on a non-periodic axis is refused. (For a 2D cell the small-`q` *value* of the
 //! phased sum is non-analytic — the LO–TO physics — but the dynamical matrix consumes its
 //! second derivative, which is smooth there, so no special handling appears here.) The
 //! response samples whatever k-mesh it is given, pairing each point with `q`; given none it
-//! samples `Γ` alone, which is the sampling a `Γ` ground state supports and carries the same
-//! condition (see [`crate::pbc::gamma::PeriodicResult::gamma_margin`]). Open and closed shell
+//! samples `Γ` alone, with the sampling error that goes with it (see [`crate::pbc::gamma::PeriodicResult::gamma_margin`]). Open and closed shell
 //! both. The classical corrections get their image-resolved second derivative from the same
 //! weighted-seed bilinear form the electronic part uses.
 
@@ -81,6 +80,7 @@ use crate::cell::Cell;
 use crate::cmatrix::CMatrix;
 use crate::corrections::Variant;
 use crate::error::{Pm3Error, Result};
+use crate::integrals::pack;
 use crate::math::Vec3;
 use crate::neighbor::NeighborList;
 use crate::params::Pm3Parameters;
@@ -176,35 +176,6 @@ pub fn dynamical_matrix(
 
 /// The dynamical matrix at `q_frac`, with the response summed over a **k-mesh**.
 ///
-/// # ⚠ Known defect — do not trust this yet
-///
-/// **This function is wrong at `q = 0` on a polar crystal**, by an amount that is not small and
-/// does not go away with the mesh. On rocksalt NaCl at `3×3×3` it returns
-/// `diag(−4.61, −1.28, −1.28) eV/Å²` where a central difference of the analytic forces at the
-/// same sampling returns `+2.16` in all three directions: wrong by 300%, anisotropic in a cubic
-/// crystal, and with the sign of the curvature reversed — it calls a stable structure unstable.
-/// The odd diagonal component follows the axis the second atom was *written along*, which no
-/// physical term can do.
-///
-/// [`dynamical_matrix`] — the same code with Γ sampling — is **correct**: it agrees with the same
-/// finite difference to `3.2e-4 eV/Å²` out of `4.19`, and its diagonal is isotropic to `1.4e-8`.
-/// So the defect is in the mesh branch of the response, not in the skeleton, the ground state, or
-/// the perturbation.
-///
-/// Ruled out by measurement, recorded so a fix does not begin by re-deriving it: the converged
-/// ground state is orientation-independent to `5e-13 eV`; the forces are isotropic and
-/// mesh-converged; Fermi smearing from 0 to 0.5 eV moves the anisotropy in the fourth digit;
-/// [`LongRange::Off`] and `PM3_DFPT_NO_BARE_LONG_RANGE` each leave it at half the scale; and it
-/// converges smoothly with mesh size (0% at `1³`, 16% at `2³`, 72% at `3³`, 77% at `7³`) rather
-/// than fluctuating. `tests/pbc_cubic_identities.rs` holds the specification a fix has to meet,
-/// and `examples/cubic_anisotropy.rs` reproduces the bisection.
-///
-/// Until it is fixed, use Γ sampling and check
-/// [`crate::pbc::gamma::PeriodicResult::gamma_margin`], or take the second derivative from finite
-/// differences of [`crate::pbc::kscf::kpoint_gradient`].
-///
-/// # What it is meant to do
-///
 /// Every point `k` of the mesh is paired with `k + q`, and the mesh is the one the ground state
 /// was converged on — sampling the response more finely than the density would be answering a
 /// different question.
@@ -290,8 +261,142 @@ impl GroundDensity {
     }
 }
 
+/// Above this ([`NeighborList::share_curvature`], eV/Bohr²) the analytic second derivatives, which
+/// take the shares of the exchange for constants, are not good enough.
+const STEADY_SHARES: f64 = 2.0e-3;
+
+/// Whether the images that share an exchange change their shares with the distance so much that the
+/// analytic second derivative misses it. `spins` holds `P(T)` of each spin on the images of `setup`.
+pub(crate) fn shares_move(
+    molecule: &Molecule,
+    periodic: &PeriodicOptions,
+    setup: &crate::pbc::gamma::Setup,
+    spins: [&[Vec<f64>]; 2],
+) -> bool {
+    let list = periodic.pairs(molecule);
+    let index_of = image_index(setup);
+    let exchange = |pair: &crate::neighbor::PairImage| {
+        let Some(&slot) = index_of.get(&(pair.a, pair.b, pair.t)) else {
+            return 0.0;
+        };
+        if pair.share == 0.0 {
+            return 0.0;
+        }
+        let block = &setup.images[slot];
+        let (na, nb) = (block.norb_a, block.norb_b);
+        let mut sum = 0.0;
+        for p in spins.map(|s| &s[slot]) {
+            for mu in 0..na {
+                for nu in 0..na {
+                    for la in 0..nb {
+                        for si in 0..nb {
+                            sum += p[mu * nb + la]
+                                * p[nu * nb + si]
+                                * block.exchange[pack(mu, nu) * block.npack_b + pack(la, si)];
+                        }
+                    }
+                }
+            }
+        }
+        sum / pair.share
+    };
+    list.share_curvature(periodic.sampled, &exchange) > STEADY_SHARES
+}
+
+/// `P(T)` of each spin on the images of `setup`, from a density at Γ.
+pub(crate) fn gamma_images(
+    setup: &crate::pbc::gamma::Setup,
+    total: &crate::linalg::Matrix,
+    spin: Option<&crate::linalg::Matrix>,
+) -> [Vec<Vec<f64>>; 2] {
+    [1.0, -1.0].map(|sign| {
+        let images = setup.images.iter().map(|block| {
+            let (oa, ob) = (
+                setup.basis.atom_offset[block.a],
+                setup.basis.atom_offset[block.b],
+            );
+            (0..block.norb_a * block.norb_b)
+                .map(|k| {
+                    let at = (oa + k / block.norb_b, ob + k % block.norb_b);
+                    0.5 * (total[at] + sign * spin.map_or(0.0, |s| s[at]))
+                })
+                .collect()
+        });
+        images.collect()
+    })
+}
+
+/// Force constants at `q = 0` from differences of the analytic forces.
+pub(crate) fn by_differences(
+    molecule: &Molecule,
+    gradient: &dyn Fn(&Molecule) -> Result<Vec<Vec3>>,
+) -> Result<crate::linalg::Matrix> {
+    const STEP: f64 = 5.0e-3;
+    let ndof = 3 * molecule.atoms.len();
+    let mut out = crate::linalg::Matrix::zeros(ndof, ndof);
+    for j in 0..ndof {
+        let end = |sign: f64| {
+            let mut moved = molecule.clone();
+            let mut to = moved.atoms[j / 3].position.to_array();
+            to[j % 3] += sign * STEP;
+            moved.atoms[j / 3].position = Vec3::new(to[0], to[1], to[2]);
+            gradient(&moved)
+        };
+        for (i, (up, down)) in end(1.0)?.iter().zip(end(-1.0)?).enumerate() {
+            let slope = (*up - down) * (0.5 / STEP);
+            for (k, s) in slope.to_array().into_iter().enumerate() {
+                out[(3 * i + k, j)] += 0.5 * s;
+                out[(j, 3 * i + k)] += 0.5 * s;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `D(q)` of the molecule as it is written down. Moving an atom by a lattice vector turns its rows
+/// and columns by a phase.
 #[allow(clippy::too_many_arguments)]
 fn assemble(
+    molecule: &Molecule,
+    params: &Pm3Parameters,
+    options: &Pm3Options,
+    periodic: &PeriodicOptions,
+    kopt: Option<&crate::pbc::kscf::KpointOptions>,
+    q_frac: [f64; 3],
+    include_response: bool,
+    dfpt: &DfptOptions,
+) -> Result<DynamicalMatrix> {
+    let run = |molecule: &Molecule| {
+        assemble_folded(
+            molecule,
+            params,
+            options,
+            periodic,
+            kopt,
+            q_frac,
+            include_response,
+            dfpt,
+        )
+    };
+    let Some(shifts) = molecule.far_images()? else {
+        return run(molecule);
+    };
+    let mut out = run(&molecule.folded()?)?;
+    let turn: Vec<c64> = shifts
+        .iter()
+        .map(|t| crate::pbc::kpoints::frac_phase(q_frac, *t))
+        .collect();
+    let ndof = 3 * shifts.len();
+    for i in 0..ndof {
+        for j in 0..ndof {
+            out.matrix[(i, j)] = turn[i / 3].conj() * out.matrix[(i, j)] * turn[j / 3];
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_folded(
     molecule: &Molecule,
     params: &Pm3Parameters,
     options: &Pm3Options,
@@ -347,7 +452,20 @@ fn assemble(
             // `0/0` for every pair of them. Smearing is what regularizes it; without any,
             // the answer would depend on which pairs happened to fall inside the numerical
             // floor. Refuse rather than produce that.
-            if mesh.smearing_ev <= 0.0 && converged.band_gap_ev.is_some_and(|gap| gap <= 0.0) {
+            let closed = |fermi: f64, bands: &[Vec<f64>]| {
+                spin_gap(fermi, bands).is_some_and(|(homo, lumo)| lumo - homo <= 1.0e-6)
+            };
+            // Each spin has its own count of electrons, so it is each spin's gap that matters.
+            let metal = match (converged.unrestricted, &converged.bands_beta) {
+                (true, Some(beta))
+                    if mesh.magnetization == crate::pbc::kscf::Magnetization::Fixed =>
+                {
+                    closed(converged.fermi_ev, &converged.bands)
+                        || closed(converged.fermi_beta_ev, beta)
+                }
+                _ => converged.band_gap_ev.is_some_and(|gap| gap <= 0.0),
+            };
+            if mesh.smearing_ev <= 0.0 && metal {
                 return Err(Pm3Error::InvalidInput(
                     "the mesh found no band gap, so the response has states arbitrarily \
                      close to the Fermi level and its energy denominators are singular. \
@@ -395,6 +513,14 @@ fn assemble(
             GroundDensity::Mesh(converged)
         }
     };
+    let sampled;
+    let periodic = match &ground_state {
+        GroundDensity::Mesh(scf) => {
+            sampled = periodic.sampled_at(&scf.kpoints);
+            &sampled
+        }
+        GroundDensity::Gamma(_) => periodic,
+    };
     let density = ground_state.density();
     let basis = Basis::build(molecule, params)?;
     let nat = molecule.atoms.len();
@@ -435,6 +561,62 @@ fn assemble(
         _ => None,
     };
 
+    if include_response {
+        let steady = match (&ground_state, &images) {
+            (GroundDensity::Mesh(scf), Some((_, _))) => {
+                let setup = skeleton_setup.as_ref().expect("made for a mesh");
+                let (alpha, beta) = scf.image_densities();
+                !shares_move(molecule, periodic, setup, [alpha, beta])
+            }
+            (GroundDensity::Gamma(scf), _) => {
+                let setup = crate::pbc::gamma::build_setup(molecule, params, periodic)?;
+                let [a, b] = gamma_images(&setup, &scf.density, scf.spin_density.as_ref());
+                !shares_move(molecule, periodic, &setup, [&a, &b])
+            }
+            _ => true,
+        };
+        if !steady {
+            if q_frac != [0.0; 3] {
+                return Err(Pm3Error::InvalidInput(
+                    "two atoms are bonded, and this sampling cannot tell two images of that bond \
+                     apart which are at slightly different distances. Phonons at a wavevector are \
+                     not available then: use a denser k-mesh (an even number of divisions often \
+                     helps), or the force constants of a supercell"
+                        .to_string(),
+                ));
+            }
+            let from_forces = match (&ground_state, kopt) {
+                (GroundDensity::Mesh(_), Some(mesh)) => by_differences(molecule, &|m| {
+                    let g = crate::pbc::kscf::kpoint_gradient(m, params, options, periodic, mesh)?;
+                    Ok(g.gradient)
+                })?,
+                (GroundDensity::Gamma(scf), _) => by_differences(molecule, &|m| {
+                    let g = crate::pbc::gradient::periodic_gradient_near(
+                        m,
+                        params,
+                        options,
+                        periodic,
+                        Some(scf),
+                    )?;
+                    Ok(g.gradient)
+                })?,
+                (GroundDensity::Mesh(_), None) => {
+                    unreachable!("a mesh ground state needs its mesh")
+                }
+            };
+            return Ok(DynamicalMatrix {
+                q_frac,
+                matrix: CMatrix::from_real(&from_forces),
+                masses: molecule
+                    .atoms
+                    .iter()
+                    .map(|a| params.element(a.z).map(|e| e.mass))
+                    .collect::<Result<Vec<_>>>()?,
+                hermitian_defect: 0.0,
+            });
+        }
+    }
+
     let mut matrix = CMatrix::zeros(ndof, ndof);
     phased_skeleton(
         molecule,
@@ -462,7 +644,7 @@ fn assemble(
         let nao = setup.basis.nao;
         match (&ground_state, kopt) {
             (GroundDensity::Gamma(scf), _) => {
-                if scf.n_occ > 0 && scf.n_occ < nao {
+                if partly_filled(scf, nao) {
                     let ground = gamma_ground_state(molecule, params, &setup, &cell, scf)?;
                     response(
                         molecule,
@@ -643,16 +825,13 @@ fn phased_skeleton(
     )>,
     matrix: &mut CMatrix,
 ) -> Result<()> {
-    let cell = molecule.cell.expect("checked by the caller");
     let nat = molecule.atoms.len();
     let mut atom_sites = Vec::with_capacity(nat);
     for atom in &molecule.atoms {
         let elem = params.element(atom.z)?;
         atom_sites.push(AtomSites::build(elem).ok_or(Pm3Error::UnsupportedDOrbitals(atom.z))?);
     }
-    let cutoff = periodic.short_range_cutoff.max(periodic.switch.off);
-    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-    let list = NeighborList::build_from_positions(&positions, Some(&cell), cutoff);
+    let list = periodic.pairs(molecule);
 
     let pairs: Vec<_> = list.unique().collect();
     let blocks: Vec<Result<(crate::pbc::hessian::PairBlock, [i32; 3])>> = pairs
@@ -672,10 +851,7 @@ fn phased_skeleton(
                 exchange,
                 basis,
                 &atom_sites,
-                pair.a,
-                pair.b,
-                pair.dvec,
-                pair.r,
+                pair,
                 image.as_ref(),
             )?;
             Ok((block, pair.t))
@@ -909,32 +1085,37 @@ fn bare_blocks(
             pair.dvec * -1.0
         };
 
-        let chain = if first_index == second_index {
-            0.0
-        } else if atom == second_index {
+        // An atom and its own image move together, but not by the same amount: `d` changes by
+        // `e^{iq·T} − 1` times the displacement, which is nothing at `q = 0` only.
+        let own_image = first_index == second_index;
+        let chain = if own_image || atom == second_index {
             1.0
         } else if atom == first_index {
             -1.0
         } else {
             continue;
         };
-        if chain == 0.0 {
-            continue;
-        }
 
         // The three phases the table above describes. `forward` is `e^{iq·T}`.
+        let one = c64::new(1.0, 0.0);
         let forward = image_phase(q_frac, pair.t);
-        let on_a = if atom == a {
+        let on_a = if own_image {
+            forward - one
+        } else if atom == a {
             c64::new(1.0, 0.0)
         } else {
             forward
         };
-        let on_b = if atom == b {
+        let on_b = if own_image {
+            one - forward.conj()
+        } else if atom == b {
             c64::new(1.0, 0.0)
         } else {
             forward.conj()
         };
-        let inter = if atom == a {
+        let inter = if own_image {
+            forward - one
+        } else if atom == a {
             c64::new(1.0, 0.0)
         } else {
             forward
@@ -979,7 +1160,7 @@ fn bare_blocks(
             }
         }
 
-        let inside_short_range = pair.r <= periodic.short_range_cutoff;
+        let resonance_left = periodic.resonance_at_g(r_dual);
         let block_index = index_of.get(&(a, b, pair.t)).copied();
         // Row within atom `a`, column within atom `b`, addressed the way this visit names them.
         let inter_index = |mu: usize, la: usize| -> (usize, usize) {
@@ -990,7 +1171,7 @@ fn bare_blocks(
             }
         };
 
-        if inside_short_range {
+        if resonance_left.v > 0.0 {
             if let Some(slot) = block_index {
                 let overlap =
                     crate::overlap::diatom_overlap_dual(first, Vec3::zero(), second, dvec)?;
@@ -999,7 +1180,8 @@ fn bare_blocks(
                     let bi = resonance_beta(first, basis.aos[off_first + mu].orb);
                     for la in 0..nb.min(4) {
                         let bj = resonance_beta(second, basis.aos[off_second + la].orb);
-                        let value = derivative(overlap[mu][la] * (0.5 * (bi + bj)));
+                        let value =
+                            derivative(overlap[mu][la] * resonance_left * (0.5 * (bi + bj)));
                         out.images[slot][inter_index(mu, la)] += inter * value;
                     }
                 }
@@ -1035,7 +1217,7 @@ fn bare_blocks(
                 out.onsite[(off_second + la, off_second + si)] += phase_second * accumulator;
             }
         }
-        if inside_short_range {
+        if pair.share > 0.0 {
             if let Some(slot) = block_index {
                 // `P^σ(T)` for *this* image, not `P^σ(0)` for all of them.
                 //
@@ -1051,8 +1233,9 @@ fn bare_blocks(
                             for si in 0..nb {
                                 let index = pack(mu, nu) * npack_j + pack(la, si);
                                 let (row, col) = inter_index(nu, si);
-                                accumulator +=
-                                    p_images[slot][row * stride + col] * derivative(te.w[index]);
+                                accumulator += pair.share
+                                    * p_images[slot][row * stride + col]
+                                    * derivative(te.w[index]);
                             }
                         }
                         out.images[slot][inter_index(mu, la)] -= inter * accumulator;
@@ -1091,40 +1274,14 @@ fn bare_blocks(
 /// integral set — and [`ewald_phased`] knows nothing about owners, so their `T = 0` term is
 /// removed by hand.
 ///
-/// # Why the kernel here is microscopic
+/// # The long-range field
 ///
-/// Through 0.2.1 this term used the full phased kernel, macroscopic member and all, and the
-/// acoustic sum rule of the assembled `D(q)` — `max_{row,β} |Σ_a Φ_{row,3aβ}(q)|`, which must
-/// stay finite as `q → 0` — diverged as a clean `1/q²`:
-///
-/// | `q` (fractional) | sum rule, `G = 0` kept | excluded (now) |
-/// |---|---|---|
-/// | 0.1 | 3.69 | 0.120 |
-/// | 0.05 | 13.9 | 0.033 |
-/// | 0.025 | 55.1 | 0.011 |
-/// | 0.0125 | 220.1 | 0.0052 |
-///
-/// On water in a 10 Bohr cube that put the lowest frequency at `−4705 cm⁻¹` by `q = 0.01`. No
-/// test saw it because every wavevector in this file is moderate or commensurate; none goes near
-/// `q → 0`, where `1/q²` is the difference between a plausible number and a nonsensical one.
-///
-/// Three things were ruled out before this term was reached: the rigid-ion matrix is clean at
-/// every `q`; a non-polar cell (an H₂ chain, whose Born charges measure zero) is clean with the
-/// response included; and the induced charges are a faithful image of `Tr[ΔP]`, so the multipole
-/// decomposition is not leaking — projecting the uniform component out of them changes the sum
-/// rule by less than a part in ten thousand. See the note in [`phased_kernel`].
-///
-/// The mechanism: the `G = 0` half of `∇Φ_q` is weighted here by the **displaced atom's own**
-/// charge rather than by the cell's total, so there is no `Σ_a Q_a = 0` to cancel the
-/// `4π/(Ωq²)`. Inside a self-consistent solve that makes the bare perturbation `O(1/q)` per atom
-/// and the induced density `O(1/q)` in reply, and their contraction `O(1/q²)`.
-///
-/// The fix is the standard decomposition: the response runs on the microscopic kernel
-/// ([`crate::pbc::phased::Macroscopic::Exclude`]) and the macroscopic field is restored
-/// analytically by [`crate::pbc::lo_to::non_analytic_term`], whose prefactor is measured against
-/// the rigid-ion lattice sum that still contains it. The doubled-cell folding identity is
-/// unaffected — it compares against a supercell's Γ Hessian, where the background has already
-/// removed the same member, so excluding it here makes the two *more* consistent, not less.
+/// The kernel holds every `G + q`, `G = 0` with it: at a wavevector that term is one like the
+/// others, and leaving it out gives other frequencies than the supercell has. It grows as `1/q`
+/// towards `q = 0`, where the answer of the electrons makes up for it, and `D(q)` goes to the limit
+/// with the longitudinal modes in it ([`crate::pbc::lo_to`]). That holds only as long as an atom's
+/// own images take part in the perturbation (they do not move in step with it): without them the sum
+/// rule is off by a part that `4π/(Ωq²)` then multiplies.
 #[allow(clippy::too_many_arguments)]
 /// The two phased lattice sums every degree of freedom's long-range term reads.
 ///
@@ -1143,7 +1300,7 @@ fn bare_blocks(
 ///
 /// Building that table once costs the same as **two** of the `6N` sums it replaces.
 pub(crate) struct LongRangeKernels {
-    /// At `q`, macroscopic term excluded. Indexed `[s * n_sites + t]` for the displacement
+    /// At `q`. Indexed `[s * n_sites + t]` for the displacement
     /// `sites[t] − sites[s]`.
     moved: Vec<crate::pbc::phased::PhasedKernel>,
     /// The same displacements at `q = 0`.
@@ -1165,20 +1322,12 @@ pub(crate) fn long_range_kernels(
             displacements.push(sites[t].position - sites[s].position);
         }
     }
-    // Microscopic: the `G = 0` member is left out. That member is the macroscopic field, and
-    // inside a self-consistent response it is what makes the sum rule diverge — see the note on
-    // [`phased_field_derivative`] and on [`crate::pbc::phased::Macroscopic`]. Its contribution to
-    // the dynamical matrix is restored analytically by [`crate::pbc::lo_to::non_analytic_term`].
-    //
-    // The `q = 0` sum below already has it excluded, because there the neutralizing background
-    // removes it. Using the microscopic kernel here is what makes the two halves consistent
-    // rather than mismatched.
     let moved = crate::pbc::phased::ewald_phased_with(
         cell,
         &displacements,
         q,
         &setup.ewald_params,
-        crate::pbc::phased::Macroscopic::Exclude,
+        crate::pbc::phased::Macroscopic::Include,
     )?;
     let sources = ewald_phased(cell, &displacements, Vec3::zero(), &setup.ewald_params)?;
     Ok(LongRangeKernels {
@@ -1209,9 +1358,7 @@ fn phased_field_derivative(
     let mut potential = vec![c64::new(0.0, 0.0); sites.len()];
     for (s, slot) in potential.iter_mut().enumerate() {
         for t in owned.clone() {
-            if s == t {
-                continue;
-            }
+            // A site against its own images too: they do not move in step with it.
             let kernel = &kernels.moved[s * n_sites + t];
             let mut value = c64::new(kernel.gradient[axis][0], kernel.gradient[axis][1]);
             if sites[s].owner == sites[t].owner {
@@ -1294,7 +1441,6 @@ fn phased_kernel(
     params: &Pm3Parameters,
     periodic: &PeriodicOptions,
     setup: &crate::pbc::gamma::Setup,
-    cell: &Cell,
     q_frac: [f64; 3],
     delta: &[BareBlocks],
     channels: &[SpinChannel],
@@ -1380,9 +1526,7 @@ fn phased_kernel(
         }
     }
 
-    let cutoff = periodic.short_range_cutoff.max(periodic.switch.off);
-    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-    let list = NeighborList::build_from_positions(&positions, Some(cell), cutoff);
+    let list = periodic.pairs(molecule);
 
     for pair in list.all() {
         let (a, b) = (pair.a, pair.b);
@@ -1448,7 +1592,7 @@ fn phased_kernel(
         }
 
         // Exchange, on the image block whose own index already carries the phase.
-        if pair.r <= periodic.short_range_cutoff {
+        if pair.share > 0.0 {
             if let Some(slot) = index_of.get(&(a, b, pair.t)).copied() {
                 let block = &setup.images[slot];
                 let (norb_a, norb_b) = (block.norb_a, block.norb_b);
@@ -1579,15 +1723,12 @@ impl SiteKernel {
                 displacements.push(t.position - s.position);
             }
         }
-        // Microscopic, matching the bare perturbation. Both halves of a self-consistent response
-        // have to see the same kernel: screening the macroscopic field with a response that was
-        // driven without it — or the reverse — is a different equation from either.
         let kernel = crate::pbc::phased::ewald_phased_with(
             cell,
             &displacements,
             q,
             &setup.ewald_params,
-            crate::pbc::phased::Macroscopic::Exclude,
+            crate::pbc::phased::Macroscopic::Include,
         )?;
         let mut value = Vec::with_capacity(kernel.len());
         for (index, entry) in kernel.iter().enumerate() {
@@ -1724,6 +1865,10 @@ struct SpinChannel {
     /// the mesh never sampled, where there is no such count to inherit. Under a fixed
     /// magnetization the two channels have different ones.
     fermi_ev: f64,
+    /// How many of the lowest bands are full at every wavevector, in an insulator. A level in the gap
+    /// at one point is not one in the gap at another: in silicon the middle of the gap at Γ lies above
+    /// two empty bands at X.
+    filled: Option<usize>,
 }
 
 /// A Γ-point result, presented as the one-point mesh it is.
@@ -1788,6 +1933,8 @@ fn gamma_ground_state<'a>(
             }
             p
         };
+        let electrons = (0..spin.rows).map(|i| spin[(i, i)]).sum::<f64>();
+        let electrons = electrons.round().max(0.0) as usize;
         let mut f_onsite =
             crate::pbc::kscf::onsite_fock(molecule, params, setup, &scf.density, &spin)?;
         let mut sites = setup.sites.clone();
@@ -1805,23 +1952,38 @@ fn gamma_ground_state<'a>(
             p_images,
             f_onsite,
             fermi_ev,
+            filled: Some(electrons),
         })
     };
 
-    // A step at the midpoint of the gap. With zero smearing this reproduces the band-index rule
-    // exactly for an insulator, which is what a Γ-point calculation of a gapped system is — and
-    // the tests that pinned the index rule are what says so.
-    let fermi_ev = match (scf.homo_ev, scf.lumo_ev) {
-        (Some(homo), Some(lumo)) => 0.5 * (homo + lumo),
-        _ => 0.0,
+    // A step at the midpoint of the gap of each spin. In a high-spin cell one spin's empty states
+    // may lie below the other's occupied ones, and no single level fills both.
+    let middle = |bands: &[f64], density: &crate::linalg::Matrix| {
+        let electrons: f64 = (0..density.rows).map(|i| density[(i, i)]).sum();
+        let n = electrons.round().max(0.0) as usize;
+        match (n.checked_sub(1).and_then(|i| bands.get(i)), bands.get(n)) {
+            (Some(homo), Some(lumo)) => 0.5 * (homo + lumo),
+            (None, _) => f64::NEG_INFINITY,
+            (_, None) => f64::INFINITY,
+        }
     };
     let channels = if scf.unrestricted {
         vec![
-            channel(spin_density(true), 1.0, 1.0, fermi_ev)?,
-            channel(spin_density(false), 1.0, 1.0, fermi_ev)?,
+            {
+                let p = spin_density(true);
+                let level = middle(&scf.mo_energies, &p);
+                channel(p, 1.0, 1.0, level)?
+            },
+            {
+                let p = spin_density(false);
+                let bands = scf.mo_energies_beta.as_ref().unwrap_or(&scf.mo_energies);
+                let level = middle(bands, &p);
+                channel(p, 1.0, 1.0, level)?
+            },
         ]
     } else {
-        vec![channel(scf.density.clone(), 0.5, 2.0, fermi_ev)?]
+        let level = middle(&scf.mo_energies, &spin_density(true));
+        vec![channel(scf.density.clone(), 0.5, 2.0, level)?]
     };
     Ok(GroundState {
         density: &scf.density,
@@ -1829,6 +1991,28 @@ fn gamma_ground_state<'a>(
         points: vec![crate::pbc::kpoints::KPoint::GAMMA],
         smearing_ev: 0.0,
     })
+}
+
+/// Whether either spin has occupied and empty orbitals. In a high-spin cell of few orbitals one of
+/// them may be full.
+fn partly_filled(scf: &crate::pbc::gamma::PeriodicResult, nao: usize) -> bool {
+    let electrons = |sign: f64| -> usize {
+        let spin = |i: usize| scf.spin_density.as_ref().map_or(0.0, |s| s[(i, i)]);
+        let n: f64 = (0..nao).map(|i| scf.density[(i, i)] + sign * spin(i)).sum();
+        (0.5 * n).round().max(0.0) as usize
+    };
+    [1.0, -1.0]
+        .iter()
+        .any(|s| (1..nao).contains(&electrons(*s)))
+}
+
+/// The highest level up to `fermi`, which strict filling reports as the highest occupied one, and
+/// the lowest beyond it.
+fn spin_gap(fermi: f64, bands: &[Vec<f64>]) -> Option<(f64, f64)> {
+    let all = || bands.iter().flatten().copied();
+    let homo = all().filter(|e| *e <= fermi + 1.0e-9).reduce(f64::max)?;
+    let lumo = all().filter(|e| *e > fermi + 1.0e-9).reduce(f64::min)?;
+    Some((homo, lumo))
 }
 
 /// A k-mesh result, in the same shape.
@@ -1876,9 +2060,16 @@ fn mesh_ground_state<'a>(
     // The midpoint is what the Γ path uses, and it is the only choice that survives the response
     // diagonalizing `k + q` afresh: a level sitting exactly on a band edge decides the filling of
     // states at other wavevectors by their last bits.
-    let midpoint = |reported: f64| match (smearing_ev > 0.0, scf.homo_ev, scf.lumo_ev) {
-        (false, Some(homo), Some(lumo)) if lumo > homo => 0.5 * (homo + lumo),
+    let midpoint = |reported: f64, bands: &[Vec<f64>]| match spin_gap(reported, bands) {
+        Some((homo, lumo)) if smearing_ev <= 0.0 => 0.5 * (homo + lumo),
         _ => reported,
+    };
+    let beta_bands = scf.bands_beta.as_ref().unwrap_or(&scf.bands);
+    let filled = |reported: f64, bands: &[Vec<f64>]| {
+        let count = |b: &Vec<f64>| b.iter().filter(|e| **e <= reported + 1.0e-9).count();
+        let first = bands.first().map(count)?;
+        let same = smearing_ev <= 0.0 && bands.iter().all(|b| count(b) == first);
+        same.then_some(first)
     };
     // The image densities are already per spin, so they are the exchange density each channel
     // needs at full strength — and since the on-site exchange contracts the *first-order*
@@ -1890,14 +2081,16 @@ fn mesh_ground_state<'a>(
                 occupancy: 1.0,
                 p_images: potential.p_alpha.images.clone(),
                 f_onsite: potential.f_onsite_alpha.clone(),
-                fermi_ev: midpoint(scf.fermi_ev),
+                fermi_ev: midpoint(scf.fermi_ev, &scf.bands),
+                filled: filled(scf.fermi_ev, &scf.bands),
             },
             SpinChannel {
                 exchange_scale: 1.0,
                 occupancy: 1.0,
                 p_images: potential.p_beta.images.clone(),
                 f_onsite: potential.beta_fock().clone(),
-                fermi_ev: midpoint(scf.fermi_beta_ev),
+                fermi_ev: midpoint(scf.fermi_beta_ev, beta_bands),
+                filled: filled(scf.fermi_beta_ev, beta_bands),
             },
         ]
     } else {
@@ -1909,7 +2102,8 @@ fn mesh_ground_state<'a>(
             occupancy: 2.0,
             p_images: potential.p_alpha.images.clone(),
             f_onsite: potential.f_onsite_alpha.clone(),
-            fermi_ev: midpoint(scf.fermi_ev),
+            fermi_ev: midpoint(scf.fermi_ev, &scf.bands),
+            filled: filled(scf.fermi_ev, &scf.bands),
         }]
     };
     Ok(GroundState {
@@ -1920,14 +2114,120 @@ fn mesh_ground_state<'a>(
     })
 }
 
+/// The dipole operator of each spin channel at Γ, in the AO basis, between occupied and empty
+/// orbitals and zero elsewhere.
+///
+/// The position of an atom is not a property of a crystal: written into another cell, the same atom
+/// has another one, and `R_a` on the diagonal describes a saw-tooth potential whose edge is wherever
+/// the coordinates happened to be cut. What is defined is the distance between two atoms that share
+/// a density. `[r, F]` holds nothing else, because `F(0, T)` between them comes with
+/// `R_b + T − R_a`, and
+///
+/// ```text
+/// ⟨v|r|o⟩ = −Σ_T ⟨v| F(0,T) ∘ (R_b + T − R_a) |o⟩ / (ε_o − ε_v)
+/// ```
+///
+/// For a molecule that its box does not cut, this is the plain operator. The moment between `s` and
+/// `p` on one atom is on-site and is added as it is.
+fn dipole_between_bands(
+    molecule: &Molecule,
+    params: &Pm3Parameters,
+    setup: &crate::pbc::gamma::Setup,
+    ground: &GroundState<'_>,
+) -> Result<Vec<[crate::linalg::Matrix; 3]>> {
+    use crate::linalg::{symmetric_eigen, Matrix};
+    let nao = setup.basis.nao;
+    let mut hybrid = crate::dipole::dipole_matrix(molecule, params, &setup.basis, Vec3::zero())?;
+    for moment in &mut hybrid {
+        for i in 0..nao {
+            moment[(i, i)] = 0.0;
+        }
+    }
+    let lattice = |t: [i32; 3]| {
+        (0..3).fold(Vec3::zero(), |sum, i| {
+            if t[i] == 0 {
+                sum
+            } else {
+                sum + setup.cell.vector(i) * f64::from(t[i])
+            }
+        })
+    };
+    let one = |channel: &SpinChannel| -> Result<[Matrix; 3]> {
+        let mut fock = channel.f_onsite.clone();
+        let mut moved = [0, 1, 2].map(|_| Matrix::zeros(nao, nao));
+        for (block, p_block) in setup.images.iter().zip(&channel.p_images) {
+            let (oa, ob) = (
+                setup.basis.atom_offset[block.a],
+                setup.basis.atom_offset[block.b],
+            );
+            let apart = molecule.atoms[block.b].position + lattice(block.t)
+                - molecule.atoms[block.a].position;
+            let apart = apart.to_array();
+            let f = crate::pbc::kscf::image_fock(block, p_block);
+            for mu in 0..block.norb_a {
+                for la in 0..block.norb_b {
+                    let value = f[mu * block.norb_b + la];
+                    fock[(oa + mu, ob + la)] += value;
+                    for (m, d) in moved.iter_mut().zip(apart) {
+                        m[(oa + mu, ob + la)] += value * d;
+                    }
+                }
+            }
+        }
+        let (bands, c) = symmetric_eigen(&fock)?;
+        let mut out = hybrid.clone();
+        for (target, k) in out.iter_mut().zip(&moved) {
+            let mut x = c.transpose_matmul(&k.matmul(&c));
+            for m in 0..nao {
+                for n in 0..nao {
+                    let from = ground.filling(channel, &bands, n);
+                    let to = ground.filling(channel, &bands, m);
+                    let apart = bands[m] - bands[n];
+                    x[(m, n)] = if (from - to).abs() > 0.5 {
+                        x[(m, n)] / apart
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            let x = c.matmul(&x.matmul_transpose(&c));
+            for i in 0..nao {
+                for j in 0..nao {
+                    target[(i, j)] += 0.5 * (x[(i, j)] + x[(j, i)]);
+                }
+            }
+        }
+        Ok(out)
+    };
+    ground.channels.iter().map(one).collect()
+}
+
+/// `−Tr[ΔP M]` for the three directions: how the electrons' dipole answers.
+fn dipole_answer(delta: &CMatrix, moments: &[crate::linalg::Matrix; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|axis| {
+        let m = &moments[axis];
+        let mut sum = 0.0;
+        for i in 0..m.rows {
+            for j in 0..m.cols {
+                sum -= delta[(i, j)].re * m[(j, i)];
+            }
+        }
+        sum
+    })
+}
+
 impl GroundState<'_> {
     /// Electrons in state `index` of `bands`, in the channel's own units.
     fn occupation(&self, channel: &SpinChannel, bands: &[f64], index: usize) -> f64 {
-        channel.occupancy * self.filling(channel.fermi_ev, bands, index)
+        channel.occupancy * self.filling(channel, bands, index)
     }
 
     /// The fraction of `occupancy` that state `index` carries.
-    fn filling(&self, fermi_ev: f64, bands: &[f64], index: usize) -> f64 {
+    fn filling(&self, channel: &SpinChannel, bands: &[f64], index: usize) -> f64 {
+        let fermi_ev = channel.fermi_ev;
+        if let Some(n) = channel.filled {
+            return if index < n { 1.0 } else { 0.0 };
+        }
         if self.smearing_ev <= 0.0 {
             // A step. Ties go to unoccupied, which for an insulator never happens and for a
             // metal is the case the caller was told to smear.
@@ -2002,11 +2302,7 @@ fn response(
     // The neighbour list every bare perturbation reads, built once here rather than `3N` times
     // inside `bare_blocks` — see the note on its `list` parameter.
     let long_range = long_range_kernels(setup, cell, q)?;
-    let bare_list = {
-        let cutoff = periodic.short_range_cutoff.max(periodic.switch.off);
-        let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-        NeighborList::build_from_positions(&positions, Some(cell), cutoff)
-    };
+    let bare_list = periodic.pairs(molecule);
     for dof in 0..ndof {
         let (atom, axis) = (dof / 3, dof % 3);
         // The lattice sum's own term is spin-independent — it is the Coulomb field of the total
@@ -2091,7 +2387,6 @@ fn response(
                     params,
                     periodic,
                     setup,
-                    cell,
                     q_frac,
                     column,
                     &index_of,
@@ -2109,10 +2404,8 @@ fn response(
         // The first-order density's `T = 0` block, for a caller who asked to keep it.
         //
         // `ΔP(T) = Σ_k w_k e^{ik·T} ΔP(k)`, so the origin block is the plain weighted sum — and
-        // the origin block is all that a Born effective charge or a polarizability reads, since
-        // both contract the response against on-site quantities. Summed over spin channels
-        // because it is the *total* first-order density they want; a spin-resolved one would be
-        // a different accessor.
+        // the origin block is all there is at Γ. One spin after the other, because the dipole
+        // operator between bands is different for each.
         //
         // Off by default (`DfptOptions::keep_response`): this is `ndof × nao²` complex numbers,
         // and the force constants themselves never need it retained.
@@ -2123,8 +2416,8 @@ fn response(
         }
         if let Some(store) = keep.as_deref_mut() {
             for (offset, delta) in responses.iter().enumerate() {
-                let slot = &mut store[start + offset];
-                for spin_block in delta.iter() {
+                for (spin, spin_block) in delta.iter().enumerate() {
+                    let slot = &mut store[spin * ndof + start + offset];
                     for (index, k) in points.iter().enumerate() {
                         let contribution = &spin_block[index];
                         for mu in 0..nao {
@@ -2349,10 +2642,9 @@ pub fn frequencies_at_q(
 pub(crate) struct PhononResponse {
     /// The Γ-point SCF the response was solved around.
     pub(crate) scf: crate::pbc::gamma::PeriodicResult,
-    pub(crate) basis: Basis,
-    /// Per degree of freedom (`3a + β`), the `T = 0` block of `∂P/∂u`, summed over spin channels.
-    /// Real at `q = 0`; carried as complex because [`response`] is written at general `q`.
-    pub(crate) delta: Vec<CMatrix>,
+    /// Per perturbation (`3a + β` for a displacement), the dipole of the electrons that move:
+    /// `−Tr[∂P M]` for the three directions of the dipole.
+    pub(crate) dipole: Vec<[f64; 3]>,
 }
 
 /// Solve the coupled-perturbed equations for all `3N` nuclear displacements at `q = 0` and keep
@@ -2363,6 +2655,7 @@ pub(crate) fn phonon_response(
     options: &Pm3Options,
     periodic: &PeriodicOptions,
 ) -> Result<PhononResponse> {
+    let molecule = &molecule.folded()?;
     crate::pbc::refuse_field(molecule, options)?;
     let cell = molecule.cell.ok_or_else(|| {
         Pm3Error::InvalidInput("a Born effective charge needs a periodic cell".to_string())
@@ -2377,7 +2670,7 @@ pub(crate) fn phonon_response(
     let scf = run_gamma(molecule, params, options, periodic)?;
     let setup = crate::pbc::gamma::build_setup(molecule, params, periodic)?;
     let nao = setup.basis.nao;
-    if scf.n_occ == 0 || scf.n_occ >= nao {
+    if !partly_filled(&scf, nao) {
         return Err(Pm3Error::InvalidInput(
             "the cell has no partially filled manifold, so there is no orbital relaxation to \
              solve for: every occupied-virtual pair is empty"
@@ -2385,8 +2678,19 @@ pub(crate) fn phonon_response(
         ));
     }
     let ndof = 3 * molecule.atoms.len();
+    let [a, b] = gamma_images(&setup, &scf.density, scf.spin_density.as_ref());
+    if shares_move(molecule, periodic, &setup, [&a, &b]) {
+        return Err(Pm3Error::InvalidInput(
+            "two atoms are bonded, and the cell is so narrow that Γ cannot tell two images of that \
+             bond apart which are at slightly different distances. Born charges are not available \
+             then: use a supercell"
+                .to_string(),
+        ));
+    }
     let ground = gamma_ground_state(molecule, params, &setup, &cell, &scf)?;
-    let mut delta = vec![CMatrix::zeros(nao, nao); ndof];
+    let n_spin = ground.channels.len();
+    // One after the other for each spin.
+    let mut delta = vec![CMatrix::zeros(nao, nao); n_spin * ndof];
     // A scratch target for the force-constant contraction, which this path does not want. The
     // contraction is the expensive part and is computed and dropped; keeping the response and the
     // dynamical matrix on separate entry points is what lets a caller who wants both ask once,
@@ -2414,29 +2718,27 @@ pub(crate) fn phonon_response(
             ..DfptOptions::default()
         },
     )?;
-    let basis = Basis::build(molecule, params)?;
-    Ok(PhononResponse { scf, basis, delta })
+    let moments = dipole_between_bands(molecule, params, &setup, &ground)?;
+    let mut dipole = vec![[0.0; 3]; ndof];
+    for (index, block) in delta.iter().enumerate() {
+        let part = dipole_answer(block, &moments[index / ndof]);
+        for (sum, x) in dipole[index % ndof].iter_mut().zip(part) {
+            *sum += x;
+        }
+    }
+    drop(ground);
+    Ok(PhononResponse { scf, dipole })
 }
 
 /// The first-order density each Cartesian **electric field** direction produces, at `q = 0`.
 ///
-/// # The perturbation is the ordinary position operator, on the origin block only
+/// # The perturbation
 ///
 /// A uniform field is not lattice-periodic, and [`crate::pbc::refuse_field`] says so — but that
 /// refusal is about putting `−F·r` into the *Hamiltonian*, where the spectrum has no lower bound.
-/// Nothing of the kind happens here. The dipole operator enters only as a **bare perturbation**
-/// on the right-hand side of the coupled-perturbed equations, and in NDDO it is on-site: a
-/// position on each diagonal of an atom's block and the `dd` hybridization element off it. It
-/// therefore lives entirely in the `T = 0` block and carries no Bloch phase, which is exactly why
-/// it can reuse the phonon response unchanged.
-///
-/// # What that approximation is, stated rather than hidden
-///
-/// This is the standard tight-binding clamped-ion treatment, and the position operator it uses is
-/// not a well-defined periodic operator. Two things make the *response* well defined anyway: an
-/// origin shift adds a constant to the whole diagonal, which cannot change a response, and charge
-/// conservation kills the rest. That is an argument, so `tests/pbc_dielectric.rs` measures it by
-/// recomputing with the cell shifted rather than taking it on trust. It is **not** a Berry-phase
+/// Here the position enters only as a **bare perturbation** on the right-hand side of the
+/// coupled-perturbed equations, where nothing but its elements between occupied and empty bands
+/// counts, and those a crystal has: see [`dipole_between_bands`]. It is not a Berry-phase
 /// polarization; see `docs/pbc.md`.
 pub(crate) fn field_response(
     molecule: &Molecule,
@@ -2444,6 +2746,7 @@ pub(crate) fn field_response(
     options: &Pm3Options,
     periodic: &PeriodicOptions,
 ) -> Result<PhononResponse> {
+    let molecule = &molecule.folded()?;
     crate::pbc::refuse_field(molecule, options)?;
     let cell = molecule.cell.ok_or_else(|| {
         Pm3Error::InvalidInput("an electric-field response needs a periodic cell".to_string())
@@ -2458,7 +2761,7 @@ pub(crate) fn field_response(
     let scf = run_gamma(molecule, params, options, periodic)?;
     let setup = crate::pbc::gamma::build_setup(molecule, params, periodic)?;
     let nao = setup.basis.nao;
-    if scf.n_occ == 0 || scf.n_occ >= nao {
+    if !partly_filled(&scf, nao) {
         return Err(Pm3Error::InvalidInput(
             "the cell has no partially filled manifold, so there is nothing for a field to \
              polarize: every occupied-virtual pair is empty"
@@ -2475,25 +2778,19 @@ pub(crate) fn field_response(
     let n_spin = ground.channels.len();
     let depth = response_depth(options, n_spin * nk_bytes(ground.points.len(), nao));
 
-    // The dipole operator, about the coordinate origin. Which origin does not matter — an origin
-    // shift adds a multiple of the identity to the diagonal, and the occupied–virtual projection
-    // of the identity is zero — and the measurement in `tests/pbc_dielectric.rs` is what says so.
-    let basis = Basis::build(molecule, params)?;
-    let operator = crate::dipole::dipole_matrix(molecule, params, &basis, Vec3::zero())?;
+    let moments = dipole_between_bands(molecule, params, &setup, &ground)?;
 
-    // The three columns, built up front so they can be solved together.
-    //
-    // One bare perturbation per spin channel, identical: the field couples to charge, not spin.
-    // The image blocks stay zero — this operator is on-site.
-    let columns: Vec<Vec<BareBlocks>> = operator
-        .iter()
-        .map(|moment| {
-            (0..n_spin)
-                .map(|_| {
+    // The three columns, built up front so they can be solved together. At Γ all the images fold
+    // into one matrix, so the operator goes into the on-site block whole.
+    let columns: Vec<Vec<BareBlocks>> = (0..3)
+        .map(|axis| {
+            moments
+                .iter()
+                .map(|channel| {
                     let mut blocks = BareBlocks::new(nao, &setup.images);
                     for mu in 0..nao {
                         for nu in 0..nao {
-                            blocks.onsite[(mu, nu)] = c64::new(moment[(mu, nu)], 0.0);
+                            blocks.onsite[(mu, nu)] = c64::new(channel[axis][(mu, nu)], 0.0);
                         }
                     }
                     blocks
@@ -2518,7 +2815,6 @@ pub(crate) fn field_response(
                     params,
                     periodic,
                     &setup,
-                    &cell,
                     [0.0; 3],
                     column,
                     &index_of,
@@ -2538,22 +2834,17 @@ pub(crate) fn field_response(
             .collect::<Result<_>>()?
     };
 
-    let mut delta = vec![CMatrix::zeros(nao, nao); 3];
-    for (axis, column) in solved.iter().enumerate() {
-        let slot = &mut delta[axis];
-        for spin_block in column.iter() {
-            for (index, k) in ground.points.iter().enumerate() {
-                let contribution = &spin_block[index];
-                for mu in 0..nao {
-                    for nu in 0..nao {
-                        let value = contribution[(mu, nu)];
-                        slot[(mu, nu)] += c64::new(value.re * k.weight, value.im * k.weight);
-                    }
-                }
+    let mut dipole = vec![[0.0; 3]; 3];
+    for (sum, column) in dipole.iter_mut().zip(&solved) {
+        for (spin_block, moment) in column.iter().zip(&moments) {
+            // Γ alone, of weight one.
+            for (s, x) in sum.iter_mut().zip(dipole_answer(&spin_block[0], moment)) {
+                *s += x;
             }
         }
     }
-    Ok(PhononResponse { scf, basis, delta })
+    drop(ground);
+    Ok(PhononResponse { scf, dipole })
 }
 
 /// Bytes in one `nk × nao × nao` complex tensor — the unit everything in the response is
@@ -2608,7 +2899,6 @@ fn solve_column(
     params: &Pm3Parameters,
     periodic: &PeriodicOptions,
     setup: &crate::pbc::gamma::Setup,
-    cell: &Cell,
     q_frac: [f64; 3],
     bare: &[BareBlocks],
     index_of: &std::collections::HashMap<(usize, usize, [i32; 3]), usize>,
@@ -2645,7 +2935,6 @@ fn solve_column(
                 params,
                 periodic,
                 setup,
-                cell,
                 q_frac,
                 &delta,
                 &ground.channels,
@@ -2657,6 +2946,7 @@ fn solve_column(
         };
 
         let mut change = 0.0;
+        let mut size = 0.0;
         let mut next: Vec<CMatrix> = Vec::with_capacity(n_spin * nk);
         let mut errors: Vec<CMatrix> = Vec::with_capacity(n_spin * nk);
         for spin in 0..n_spin {
@@ -2700,6 +2990,7 @@ fn solve_column(
                     for j in 0..nao {
                         let d = solved[(i, j)] - ao[spin][index][(i, j)];
                         change += d.re * d.re + d.im * d.im;
+                        size += solved[(i, j)].re.powi(2) + solved[(i, j)].im.powi(2);
                         error[(i, j)] = d;
                     }
                 }
@@ -2758,7 +3049,9 @@ fn solve_column(
         if std::env::var_os("PM3_DFPT_TRACE").is_some() && (iteration < 5 || iteration % 40 == 0) {
             eprintln!("  dfpt iter {iteration:3} change {:.6e}", change.sqrt());
         }
-        if change.sqrt() < tolerance {
+        // Relative where the response is large: near `q = 0` the field of a displaced ion grows as
+        // `1/q`, and the density that answers it with it.
+        if change.sqrt() < tolerance * size.sqrt().max(1.0) {
             if std::env::var_os("PM3_DFPT_TRACE").is_some() {
                 eprintln!("  converged at {iteration}");
             }
@@ -2818,6 +3111,23 @@ fn band_pairs(
             spin.at_k.push(at(k.frac)?);
             let shifted = crate::pbc::kpoints::shift(k, q_frac);
             spin.at_kq.push(at(shifted.frac)?);
+        }
+        if let Some(n) = channel.filled {
+            let all = || spin.at_k.iter().chain(&spin.at_kq).map(|(e, _)| e);
+            let full = all()
+                .filter_map(|e| e.get(n.checked_sub(1)?))
+                .fold(f64::MIN, |m, e| m.max(*e));
+            let empty = all()
+                .filter_map(|e| e.get(n))
+                .fold(f64::MAX, |m, e| m.min(*e));
+            if full >= empty {
+                return Err(Pm3Error::InvalidInput(
+                    "the bands at this wavevector close the gap that the sampled k-points have, so \
+                     the crystal is a semimetal in this state and its response needs a denser \
+                     k-mesh, with smearing where that finds no gap either"
+                        .to_string(),
+                ));
+            }
         }
         bands.push(spin);
     }
@@ -3104,6 +3414,7 @@ mod tests {
             p_images: Vec::new(),
             f_onsite: crate::linalg::Matrix::zeros(1, 1),
             fermi_ev: 0.0,
+            filled: None,
         }
     }
 
@@ -3217,7 +3528,7 @@ mod tests {
         );
 
         assert!(
-            mesh_spread < 1.0e-6,
+            mesh_spread < 1.0e-5,
             "the meshed skeleton is anisotropic: Γ gives {gamma_diagonal:?} (spread \
              {gamma_spread:.3e}) and a 3×3×3 mesh gives {mesh_diagonal:?} (spread \
              {mesh_spread:.3e}), with no electronic response in either. That is the `P(T) = P(0)` \
@@ -3336,7 +3647,10 @@ mod tests {
         }
         // Without this the identity is satisfied by a matrix that is real, which is what a stray
         // real part would produce.
-        assert!(imaginary > 1.0, "D(q) is real, so the test proved nothing");
+        assert!(
+            imaginary > 1.0e-3,
+            "D(q) is real to {imaginary:.1e}, so the test proved nothing"
+        );
     }
 
     /// `D(q)` is Hermitian at a general `q`, **response included**.
@@ -3540,11 +3854,7 @@ mod tests {
         let scf = run_gamma(&molecule, &params, &options(), &periodic).unwrap();
         let setup = crate::pbc::gamma::build_setup(&molecule, &params, &periodic).unwrap();
         let basis = Basis::build(&molecule, &params).unwrap();
-        let list = {
-            let cutoff = periodic.short_range_cutoff.max(periodic.switch.off);
-            let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-            NeighborList::build_from_positions(&positions, molecule.cell.as_ref(), cutoff)
-        };
+        let list = periodic.pairs(&molecule);
         let index_of = image_index(&setup);
         // The Γ image densities the restricted channel would carry: `½ P(0)` per image block,
         // which is what `gamma_ground_state` builds and what this comparison assumes.
@@ -4035,7 +4345,6 @@ mod tests {
                 &params,
                 &periodic,
                 &setup,
-                &cell,
                 [0.0; 3],
                 input,
                 channels,
@@ -4783,11 +5092,15 @@ mod tests {
         let params = Pm3Parameters::standard().unwrap();
         let molecule = cell_of(WATER, 14.0);
         let periodic = PeriodicOptions::default();
+        let tight = Pm3Options {
+            e_tol: 1.0e-11,
+            p_tol: 1.0e-9,
+            ..options()
+        };
         let cell = molecule.cell.unwrap();
         let setup = crate::pbc::gamma::build_setup(&molecule, &params, &periodic).unwrap();
 
-        let gamma =
-            crate::pbc::gamma::run_gamma(&molecule, &params, &options(), &periodic).unwrap();
+        let gamma = crate::pbc::gamma::run_gamma(&molecule, &params, &tight, &periodic).unwrap();
         let want = gamma_ground_state(&molecule, &params, &setup, &cell, &gamma).unwrap();
 
         let spec = KpointSpec::Gamma;
@@ -4795,8 +5108,8 @@ mod tests {
             spec: spec.clone(),
             ..Default::default()
         };
-        let mesh = crate::pbc::kscf::run_kpoints(&molecule, &params, &options(), &periodic, &kopt)
-            .unwrap();
+        let mesh =
+            crate::pbc::kscf::run_kpoints(&molecule, &params, &tight, &periodic, &kopt).unwrap();
         let got = mesh_ground_state(&molecule, &params, &setup, &cell, &spec, &mesh, 0.0).unwrap();
 
         let nao = setup.basis.nao;

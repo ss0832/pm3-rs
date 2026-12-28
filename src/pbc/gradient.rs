@@ -46,10 +46,9 @@ use crate::error::{Pm3Error, Result};
 use crate::integrals::{pack, pair_two_electron_g};
 use crate::linalg::Matrix;
 use crate::math::{Mat3, Vec3};
-use crate::neighbor::NeighborList;
 use crate::params::{Pm3Element, Pm3Parameters};
 use crate::pbc::ewald::{ewald, ChargeSite, EwaldParams};
-use crate::pbc::gamma::{run_gamma, PeriodicOptions, PeriodicResult};
+use crate::pbc::gamma::{run_gamma_near, PeriodicOptions, PeriodicResult};
 use crate::pbc::multipole::AtomSites;
 use crate::pbc::screen::point_pair_g;
 use crate::scf::Pm3Options;
@@ -164,7 +163,19 @@ pub fn periodic_gradient(
     options: &Pm3Options,
     periodic: &PeriodicOptions,
 ) -> Result<PeriodicGradient> {
-    let scf = run_gamma(molecule, params, options, periodic)?;
+    periodic_gradient_near(molecule, params, options, periodic, None)
+}
+
+/// [`periodic_gradient`] of the state next to `near`.
+pub(crate) fn periodic_gradient_near(
+    molecule: &Molecule,
+    params: &Pm3Parameters,
+    options: &Pm3Options,
+    periodic: &PeriodicOptions,
+    near: Option<&PeriodicResult>,
+) -> Result<PeriodicGradient> {
+    let molecule = &molecule.folded()?;
+    let scf = run_gamma_near(molecule, params, options, periodic, near)?;
     let density = GammaDensity {
         density: &scf.density,
         spin: scf.spin_density.as_ref(),
@@ -216,9 +227,10 @@ pub fn forces_and_stress<D: PairDensity>(
         let elem = params.element(atom.z)?;
         atom_sites.push(AtomSites::build(elem).ok_or(Pm3Error::UnsupportedDOrbitals(atom.z))?);
     }
-    let cutoff = periodic.short_range_cutoff.max(periodic.switch.off);
-    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-    let list = NeighborList::build_from_positions(&positions, Some(&cell), cutoff);
+    let list = periodic.pairs(molecule);
+
+    // The exchange of each image without its share, for the derivative of the shares below.
+    let mut exchange_ev = std::collections::HashMap::new();
 
     for pair in list.unique() {
         let (a, b) = (pair.a, pair.b);
@@ -284,7 +296,8 @@ pub fn forces_and_stress<D: PairDensity>(
         // needs the density *of this image*.
         let off_first = basis.atom_offset[first_index];
         let off_second = basis.atom_offset[second_index];
-        if pair.r <= periodic.short_range_cutoff {
+        let resonance_left = periodic.resonance_at_g(r_dual);
+        if resonance_left.v > 0.0 {
             let overlap = crate::overlap::diatom_overlap_dual(first, Vec3::zero(), second, dvec)?;
             // The index runs over three things at once — the overlap block, the AO table, and the
             // density block — so it stays an index.
@@ -296,8 +309,9 @@ pub fn forces_and_stress<D: PairDensity>(
                     // Both `(μ,λ)` and `(λ,μ)` are occupied by the same physical term, hence
                     // the density element appearing twice.
                     let coefficient = inter.get(mu, la) * (bi + bj);
+                    let left = overlap[mu][la] * resonance_left;
                     for (axis, slot) in derivative.iter_mut().enumerate() {
-                        *slot += coefficient * overlap[mu][la].d[axis];
+                        *slot += coefficient * left.d[axis];
                     }
                 }
             }
@@ -306,7 +320,8 @@ pub fn forces_and_stress<D: PairDensity>(
         // Two-electron: Coulomb from the screened table, exchange from the full one — the same
         // asymmetry the Fock build uses, for the same reason.
         let npack_j = second.n_orb * (second.n_orb + 1) / 2;
-        let inside_exchange = pair.r <= periodic.short_range_cutoff;
+        let inside_exchange = pair.share > 0.0;
+        let mut whole_exchange = 0.0;
         for mu in 0..na {
             for nu in 0..na {
                 for la in 0..nb {
@@ -326,13 +341,16 @@ pub fn forces_and_stress<D: PairDensity>(
                             let (alpha_ns, beta_ns) = inter.spin_pair(nu, si);
                             let exchange_weight = -(alpha_ml * alpha_ns + beta_ml * beta_ns);
                             for (axis, slot) in derivative.iter_mut().enumerate() {
-                                *slot += exchange_weight * te.w[index].d[axis];
+                                *slot += pair.share * exchange_weight * te.w[index].d[axis];
                             }
+                            whole_exchange += exchange_weight * te.w[index].v;
                         }
                     }
                 }
             }
         }
+
+        exchange_ev.insert((a, b, pair.t), whole_exchange);
 
         // Core-core: the PM3 pair energy with its Klopman-Ohno monopole switched to the point
         // form the lattice sum already carries.
@@ -359,6 +377,25 @@ pub fn forces_and_stress<D: PairDensity>(
         gradient[second_index] += contribution;
         gradient[first_index] -= contribution;
         accumulate_outer(&mut virial, contribution, dvec);
+    }
+
+    // Two images that share a density share it by their distances.
+    let shares = list.share_derivative(periodic.sampled, &|p| {
+        let back = (p.b, p.a, p.t.map(|n| -n));
+        let found = exchange_ev.get(&(p.a, p.b, p.t));
+        found
+            .or_else(|| exchange_ev.get(&back))
+            .copied()
+            .unwrap_or(0.0)
+    });
+    for (pair, slope) in list.all().iter().zip(&shares) {
+        if *slope != 0.0 {
+            // Every pair is in the list from both of its ends.
+            let contribution = pair.dvec * (0.5 * slope / pair.r);
+            gradient[pair.b] += contribution;
+            gradient[pair.a] -= contribution;
+            accumulate_outer(&mut virial, contribution, pair.dvec);
+        }
     }
 
     // --- the lattice sum -------------------------------------------------------------------
@@ -593,23 +630,39 @@ fn add_in_place(target: &mut Mat3, other: &Mat3) {
 
 #[inline]
 /// Zero every component of a strain derivative that touches a non-periodic direction.
-fn project_onto_periodic(m: &Mat3, cell: &crate::cell::Cell) -> Mat3 {
-    let mut out = Mat3::zero();
-    for &alpha in &cell.periodic_indices() {
-        for &beta in &cell.periodic_indices() {
-            let value = match alpha {
-                0 => m.col[beta].x,
-                1 => m.col[beta].y,
-                _ => m.col[beta].z,
-            };
-            match alpha {
-                0 => out.col[beta].x = value,
-                1 => out.col[beta].y = value,
-                _ => out.col[beta].z = value,
-            }
+pub(crate) fn project_onto_periodic(m: &Mat3, cell: &crate::cell::Cell) -> Mat3 {
+    // The projector on the line or the plane that the lattice vectors span, whichever way it lies.
+    let vectors = cell.periodic_indices();
+    let mut p = Mat3::zero();
+    match vectors[..] {
+        [] => return p,
+        [a] => {
+            let e = cell.vector(a).normalized();
+            accumulate_outer(&mut p, e, e);
         }
+        [a, b] => {
+            let n = cell.vector(a).cross(cell.vector(b)).normalized();
+            for e in [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ] {
+                accumulate_outer(&mut p, e, e);
+            }
+            accumulate_outer(&mut p, n * -1.0, n);
+        }
+        _ => return *m,
     }
-    out
+    let right = Mat3::from_columns(
+        m.mul_vec(p.col[0]),
+        m.mul_vec(p.col[1]),
+        m.mul_vec(p.col[2]),
+    );
+    Mat3::from_columns(
+        p.mul_vec(right.col[0]),
+        p.mul_vec(right.col[1]),
+        p.mul_vec(right.col[2]),
+    )
 }
 
 fn scale(m: &Mat3, factor: f64) -> Mat3 {

@@ -58,6 +58,7 @@ pub fn dc_gradient(
     options: &Pm3Options,
     dc: &DcOptions,
 ) -> Result<DcGradient> {
+    crate::gradient::refuse_capped_bond(molecule)?;
     let scf = run_dc(molecule, params, options, dc)?;
     let mut gradient = if scf.unrestricted {
         // Split the total density back into spin channels; the exchange term is the only part
@@ -127,6 +128,8 @@ pub fn dc_periodic_gradient(
     periodic: &PeriodicOptions,
     dc: &DcOptions,
 ) -> Result<DcPeriodicGradient> {
+    crate::gradient::refuse_capped_bond(molecule)?;
+    let molecule = &molecule.folded()?;
     let scf = run_dc_gamma(molecule, params, options, periodic, dc)?;
     let basis = Basis::build(molecule, params)?;
     let density = GammaDensity {

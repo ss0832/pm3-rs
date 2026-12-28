@@ -215,6 +215,7 @@ pub fn berry_polarization(
     kopts: &KpointOptions,
     strings: usize,
 ) -> Result<BerryPolarization> {
+    let molecule = &molecule.folded()?;
     crate::pbc::refuse_field(molecule, options)?;
     let cell = molecule
         .cell
@@ -237,7 +238,8 @@ pub fn berry_polarization(
 
     let scf: KpointResult =
         crate::pbc::kscf::run_kpoints(molecule, params, options, periodic, kopts)?;
-    let setup = crate::pbc::gamma::build_setup(molecule, params, periodic)?;
+    let sampled = periodic.sampled_at(&scf.kpoints);
+    let setup = crate::pbc::gamma::build_setup(molecule, params, &sampled)?;
     let basis = Basis::build(molecule, params)?;
     let potential = crate::pbc::kscf::converged_potential(molecule, params, &setup, &scf)?;
 
@@ -298,6 +300,7 @@ pub fn berry_polarization(
         let (t1, t2) = ((axis + 1) % 3, (axis + 2) % 3);
         let mut total_phase = 0.0_f64;
         let mut transverse_count = 0usize;
+        let mut branches = vec![Branch::default(); manifolds.len()];
 
         for i1 in 0..divisions[t1].max(1) {
             for i2 in 0..divisions[t2].max(1) {
@@ -306,7 +309,7 @@ pub fn berry_polarization(
                 base[t2] = i2 as f64 / divisions[t2].max(1) as f64;
 
                 let mut string_phase = 0.0_f64;
-                for (beta_spin, n_occ, weight) in &manifolds {
+                for ((beta_spin, n_occ, weight), branch) in manifolds.iter().zip(&mut branches) {
                     // The occupied coefficients at each point of the string.
                     let mut coefficients: Vec<CMatrix> = Vec::with_capacity(strings);
                     for j in 0..strings {
@@ -353,7 +356,8 @@ pub fn berry_polarization(
                         // the argument, which is the only part that matters.
                         accumulated = (accumulated * d) / (accumulated * d).norm();
                     }
-                    string_phase += weight * accumulated.arg() / (2.0 * std::f64::consts::PI);
+                    string_phase += weight * branch.follow(i2 == 0, accumulated.arg())
+                        / (2.0 * std::f64::consts::PI);
                 }
                 total_phase += string_phase;
                 transverse_count += 1;
@@ -398,4 +402,28 @@ pub fn berry_polarization(
         quantum,
         string_length: strings,
     })
+}
+/// The phases of neighbouring strings, each on the branch of the one before it.
+///
+/// The phase of a string is known up to `2π`. A mean over strings of which some came out near `π` and
+/// others near `−π` is off by a fraction of the quantum, which no folding by the quantum removes.
+#[derive(Clone, Default)]
+pub(crate) struct Branch {
+    row: Option<f64>,
+    last: Option<f64>,
+}
+
+impl Branch {
+    /// `phase`, moved by whole turns to be next to its neighbour's. `new_row` says that this string is
+    /// the first of a row, whose neighbour is the first of the row before.
+    pub(crate) fn follow(&mut self, new_row: bool, phase: f64) -> f64 {
+        const TURN: f64 = 2.0 * std::f64::consts::PI;
+        let near = if new_row { self.row } else { self.last };
+        let phase = near.map_or(phase, |near| phase - TURN * ((phase - near) / TURN).round());
+        if new_row {
+            self.row = Some(phase);
+        }
+        self.last = Some(phase);
+        phase
+    }
 }

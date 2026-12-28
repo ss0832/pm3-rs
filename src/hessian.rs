@@ -17,7 +17,7 @@
 
 use crate::dual::Scalar;
 use crate::error::{Pm3Error, Result};
-use crate::gradient::closed_form_gradient;
+use crate::gradient::closed_form_gradient_near;
 use crate::linalg::{symmetric_eigen, Matrix};
 use crate::math::Vec3;
 use crate::params::Pm3Parameters;
@@ -34,7 +34,7 @@ static N_LOC_AOS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) const MIB: usize = 1024 * 1024;
 
-fn checked_workspace_bytes(items: &[usize]) -> usize {
+pub(crate) fn checked_workspace_bytes(items: &[usize]) -> usize {
     items
         .iter()
         .copied()
@@ -174,6 +174,28 @@ pub(crate) fn tighten_scf_for_hessian(options: &Pm3Options) -> Pm3Options {
     o
 }
 
+/// The ground state to the tightest tolerance that it can be had to. Where orbitals are degenerate
+/// the density can keep turning among states of one energy, by more than the tightest asks for.
+pub(crate) fn run_tightly(
+    molecule: &Molecule,
+    params: &Pm3Parameters,
+    options: &Pm3Options,
+) -> Result<crate::scf::Pm3Result> {
+    let mut last = crate::scf::run_pm3(molecule, params, options);
+    for (e_tol, p_tol) in [(1.0e-10, 1.0e-8), (1.0e-9, 1.0e-6)] {
+        if !matches!(last, Err(crate::error::Pm3Error::ScfNotConverged { .. })) {
+            break;
+        }
+        let looser = Pm3Options {
+            e_tol: options.e_tol.max(e_tol),
+            p_tol: options.p_tol.max(p_tol),
+            ..options.clone()
+        };
+        last = crate::scf::run_pm3(molecule, params, &looser);
+    }
+    last
+}
+
 /// **Analytic** second derivatives of the classical D3/H4/X correction energy (eV/Bohr²,
 /// `3N × 3N`), by forward-mode automatic differentiation ([`crate::dual2::Dual2`]) of the
 /// scalar-generic correction energy — the D3 coordination-number coupling included, since the
@@ -287,17 +309,22 @@ pub fn numerical_hessian(
         .map_err(|e| crate::error::Pm3Error::InvalidInput(format!("rayon pool: {e}")))?;
 
     // Column j = (grad(+step·e_j) − grad(−step·e_j)) / (2·step); columns are independent.
+    // Every displaced geometry stays in the electronic state of this one.
+    let here = run_tightly(molecule, params, options)?;
+    let stop = crate::interrupt::Token::current();
     let columns: Vec<Result<Vec<f64>>> = pool.install(|| {
         (0..ndof)
             .into_par_iter()
             .map(|j| {
+                stop.check()?;
                 let (atom, k) = (j / 3, j % 3);
                 let mut plus = molecule.clone();
                 let mut minus = molecule.clone();
                 displace(&mut plus.atoms[atom].position, k, step);
                 displace(&mut minus.atoms[atom].position, k, -step);
-                let gp = closed_form_gradient(&plus, params, options)?;
-                let gm = closed_form_gradient(&minus, params, options)?;
+                let at = |m: &Molecule| closed_form_gradient_near(m, params, options, Some(&here));
+                let (gp, gm) =
+                    stop.scope(|| Ok::<_, crate::error::Pm3Error>((at(&plus)?, at(&minus)?)))?;
                 let mut col = vec![0.0; ndof];
                 for a in 0..nat {
                     for c in 0..3 {
@@ -370,7 +397,7 @@ pub fn vibrational_analysis(
     let rigid = crate::rigid::rigid_body_basis(
         &positions,
         &masses,
-        crate::rigid::RigidMotions::TranslationsAndRotations,
+        crate::rigid::RigidMotions::of_a_molecule(options.field),
     );
     // What the Hessian would have said about those directions, kept as the diagnostic it is: it
     // measures how well converged this second derivative is, and after projection the modes
@@ -473,7 +500,7 @@ fn analytic_hessian_core(
 ) -> Result<Matrix> {
     use crate::dual2::Dual2;
 
-    let scf = crate::scf::run_pm3(molecule, params, options)?;
+    let scf = run_tightly(molecule, params, options)?;
     if scf.unrestricted {
         // The open-shell (UHF) skeleton/response is still s/p-only; d-containing
         // open-shell systems use the numerical Hessian (central differences of the

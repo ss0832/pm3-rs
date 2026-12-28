@@ -31,7 +31,6 @@ use crate::error::{Pm3Error, Result};
 use crate::integrals::{pack, pair_two_electron_g};
 use crate::linalg::Matrix;
 use crate::math::Vec3;
-use crate::neighbor::NeighborList;
 use crate::params::Pm3Parameters;
 use crate::pbc::ewald::ewald;
 use crate::pbc::gamma::{
@@ -140,7 +139,6 @@ pub(crate) fn fock_derivative_pairs(
 ) -> Result<Matrix> {
     use crate::pbc::gradient::resonance_beta;
 
-    let cell = molecule.cell.expect("periodic");
     let nat = molecule.atoms.len();
     let mut out = Matrix::zeros(basis.nao, basis.nao);
 
@@ -149,9 +147,7 @@ pub(crate) fn fock_derivative_pairs(
         let elem = params.element(a.z)?;
         atom_sites.push(AtomSites::build(elem).ok_or(Pm3Error::UnsupportedDOrbitals(a.z))?);
     }
-    let cutoff = periodic.short_range_cutoff.max(periodic.switch.off);
-    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-    let list = NeighborList::build_from_positions(&positions, Some(&cell), cutoff);
+    let list = periodic.pairs(molecule);
 
     for pair in list.all() {
         if pair.a != atom && pair.b != atom {
@@ -235,8 +231,8 @@ pub(crate) fn fock_derivative_pairs(
             }
         };
 
-        let inside_short_range = pair.r <= periodic.short_range_cutoff;
-        if inside_short_range {
+        let resonance_left = periodic.resonance_at_g(r_dual);
+        if resonance_left.v > 0.0 {
             let overlap = crate::overlap::diatom_overlap_dual(first, Vec3::zero(), second, dvec)?;
             #[allow(clippy::needless_range_loop)]
             for mu in 0..na.min(4) {
@@ -244,7 +240,8 @@ pub(crate) fn fock_derivative_pairs(
                 for la in 0..nb.min(4) {
                     let bj = resonance_beta(second, basis.aos[off_second + la].orb);
                     // Not halved: each visit fills its own block once.
-                    out[inter_index(mu, la)] += derivative(overlap[mu][la] * (0.5 * (bi + bj)));
+                    out[inter_index(mu, la)] +=
+                        derivative(overlap[mu][la] * resonance_left * (0.5 * (bi + bj)));
                 }
             }
         }
@@ -281,7 +278,7 @@ pub(crate) fn fock_derivative_pairs(
                 out[(off_second + la, off_second + si)] += accumulator;
             }
         }
-        if inside_short_range {
+        if pair.share > 0.0 {
             for mu in 0..na {
                 for la in 0..nb {
                     let mut accumulator = 0.0;
@@ -289,6 +286,7 @@ pub(crate) fn fock_derivative_pairs(
                         for si in 0..nb {
                             let index = pack(mu, nu) * npack_j + pack(la, si);
                             accumulator += 0.5
+                                * pair.share
                                 * density[(off_first + nu, off_second + si)]
                                 * derivative(te.w[index]);
                         }

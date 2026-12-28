@@ -59,10 +59,22 @@ So: to compare against a MOPAC run, either give MOPAC `NOMM` or give pm3-rs
 
 `field` is volts per Ångström, the unit MOPAC's own `FIELD=` keyword takes, and
 reaches the energy, the analytic gradient and the analytic Hessian for both
-references. It is refused under periodic boundary conditions, where `−f·r` is not
+references. The sign is MOPAC's too: the energy is `E₀ + f·μ`, so a positive
+charge is pushed *against* `field`. For a field in the usual sense, `E₀ − F·μ`,
+pass `−F`. It is refused under periodic boundary conditions, where `−f·r` is not
 lattice-periodic and the energy per cell would depend on which cell was chosen.
 A **charged** molecule in a field has no minimum — the net force never vanishes —
 so `optimize` warns and runs rather than converging.
+
+
+In urea, a carbamate, or another group with two nitrogen atoms on one carbonyl,
+the amide correction goes to one of them only, the one that comes first in the
+input, as in MOPAC. So with `+mmok` the energy of such a molecule can change with
+the order of its atoms, by up to about 1 kcal/mol.
+
+In a field a molecule keeps only its translations as motions without a restoring
+force: `frequencies` and `ir_spectrum` then report the librations as well, three
+frequencies being zero instead of six.
 
 ---
 
@@ -304,11 +316,9 @@ Energies **per unit cell**: `energy_ev`, `electronic_ev`, `core_ev`,
 `converged` and `n_kpoints`. A Γ-point run also returns `gamma_margin_bohr`; a
 k-point run returns `band_gap_ev` and `fermi_ev`.
 
-> **Check `gamma_margin_bohr`.** One k-point substitutes `P(Γ)` for `P(0, T)` at
-> every image, which is exact only when no image lies inside the exchange range.
-> A cell one Bohr too narrow converges cleanly to an answer wrong by tens of eV.
-> Positive is fine; negative means use `kpts` or a larger supercell. See
-> [`pbc.md`](pbc.md).
+> **Check `gamma_margin_bohr`.** Where it is negative, Γ alone leaves a sampling
+> error that grows as the cell gets narrower (0.03 eV for water at 6.4 Å, 0.8 eV
+> at 4.2 Å): compare with `kpts` or a larger supercell. See [`pbc.md`](pbc.md).
 
 ### `periodic_forces(...) -> dict`
 

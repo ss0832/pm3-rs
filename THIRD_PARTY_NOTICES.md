@@ -68,8 +68,9 @@ separates them and names the upstream file behind each.
   the authors' public implementation and Cuby interface parameter table; see
   `third_party/h_bonds4/NOTICE`.
 - X: J. Rezac and P. Hobza, *Chem. Phys. Lett.* **506**, 286-289 (2011),
-  DOI 10.1016/j.cplett.2011.03.009. Parameters follow MOPAC
-  `corrections/disp_DnX.F90`.
+  DOI 10.1016/j.cplett.2011.03.009. The parameters are those of the D3H4X
+  method, P. S. Brahmkshatriya et al., *Curr. Comput. Aided Drug Des.* **9**,
+  118-129 (2013), table 2, as in MOPAC `corrections/disp_DnX.F90`.
 
 ## PySEQM
 

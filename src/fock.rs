@@ -290,7 +290,28 @@ pub fn build_fock_spin(
     p_tot: &Matrix,
     p_spin: &Matrix,
 ) -> Result<Matrix> {
-    let mut f = core.h_core.clone();
+    add_two_electron(
+        molecule,
+        basis,
+        params,
+        core,
+        Some(&core.h_core),
+        p_tot,
+        p_spin,
+    )
+}
+
+/// `J(p_tot) − K(p_spin)`, on top of `base` if there is one.
+pub(crate) fn add_two_electron(
+    molecule: &Molecule,
+    basis: &Basis,
+    params: &Pm3Parameters,
+    core: &CoreHamiltonian,
+    base: Option<&Matrix>,
+    p_tot: &Matrix,
+    p_spin: &Matrix,
+) -> Result<Matrix> {
+    let mut f = base.map_or_else(|| Matrix::zeros(basis.nao, basis.nao), Matrix::clone);
 
     // One-center (intra-atomic) contributions.
     for (ia, atom) in molecule.atoms.iter().enumerate() {

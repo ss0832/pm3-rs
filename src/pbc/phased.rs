@@ -177,22 +177,12 @@ pub fn ewald_phased(
 /// across the whole crystal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Macroscopic {
-    /// Keep it. The right choice for a *fixed-charge* lattice sum, where charge neutrality gives
-    /// the term a finite `q → 0` limit, and for any absolute energy.
+    /// Keep it. This is the lattice sum itself.
     Include,
     /// Leave it out, so the kernel carries only the microscopic (`G ≠ 0`) field.
     ///
-    /// The right choice inside a **self-consistent response**. Keeping it there makes the bare
-    /// perturbation `O(1/q)` per atom and the induced density `O(1/q)` in reply, so their
-    /// contraction is `O(1/q²)` — and the per-atom factors do not factorize out of the product,
-    /// so the `Σ_a Q_a = 0` that saves the fixed-charge sum cannot save this one. Measured on
-    /// water: the acoustic sum rule of `D(q)` grows as `1/q²` with it and falls linearly in `q`
-    /// without it.
-    ///
-    /// What is dropped is not lost: the macroscopic field's contribution to the dynamical matrix
-    /// is exactly the non-analytic term [`crate::pbc::lo_to::non_analytic_term`] computes from the
-    /// Born charges and `ε∞`, which is the standard decomposition and the only one in which the
-    /// `q → 0` limit is direction dependent rather than divergent.
+    /// For comparisons with a calculation at `q = 0`, where the term is absent. A response at finite
+    /// `q` needs the field: without it `D(q)` is not that of the supercell it folds onto.
     Exclude,
 }
 
@@ -781,15 +771,9 @@ fn longest(displacements: &[Vec3]) -> f64 {
 fn shifted_reciprocal(cell: &Cell, q: Vec3, gmax: f64) -> Vec<(bool, Vec3)> {
     let basis = cell.reciprocal_basis();
     let mut limits = [0i32; 3];
-    for (index, b) in &basis {
-        let length = b.norm();
-        // Widened by `|q|`, because the bound is on `|G + q|` and `q` can be as long as half a
-        // reciprocal vector.
-        limits[*index] = if length > 0.0 {
-            ((gmax + q.norm()) / length).ceil() as i32
-        } else {
-            0
-        };
+    for index in cell.periodic_indices() {
+        // Widened by `|q|`, because the bound is on `|G + q|`.
+        limits[index] = crate::pbc::ewald::reciprocal_limit(cell, index, gmax + q.norm());
     }
     let vector_of = |index: usize| -> Vec3 {
         basis

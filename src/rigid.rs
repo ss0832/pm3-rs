@@ -50,6 +50,18 @@ pub enum RigidMotions {
     TranslationsOnly,
 }
 
+impl RigidMotions {
+    /// Those that cost a molecule no energy. A uniform field turns it, so in one the rotations are
+    /// motions like any other.
+    pub fn of_a_molecule(field: Option<Vec3>) -> Self {
+        if field.is_some_and(|f| f.norm2() > 0.0) {
+            Self::TranslationsOnly
+        } else {
+            Self::TranslationsAndRotations
+        }
+    }
+}
+
 /// An orthonormal basis for the rigid-body subspace in **mass-weighted** coordinates.
 ///
 /// `positions` are Cartesian (any consistent length unit — only differences enter) and `masses`
@@ -90,27 +102,53 @@ pub fn rigid_body_basis(
         candidates.push(vector);
     }
     if motions == RigidMotions::TranslationsAndRotations {
-        for axis in 0..3 {
-            let mut vector = vec![0.0; ndof];
-            for atom in 0..nat {
-                let r = positions[atom].to_array();
-                let d = [r[0] - centre[0], r[1] - centre[1], r[2] - centre[2]];
-                // The rotation generator about `axis`: `e_axis × d`.
-                let cross = match axis {
-                    0 => [0.0, -d[2], d[1]],
-                    1 => [d[2], 0.0, -d[0]],
-                    _ => [-d[1], d[0], 0.0],
-                };
-                let root = masses[atom].sqrt();
-                for (component, value) in cross.iter().enumerate() {
-                    vector[3 * atom + component] = root * value;
-                }
+        // About the principal axes, where a molecule on a line shows as one moment that is
+        // nothing: an optimized CO2 is straight to 1e-6 Å and no better, and a rotation about its
+        // own axis would then be made of that noise and take one of its two bending modes away.
+        let away: Vec<Vec3> = positions
+            .iter()
+            .take(nat)
+            .map(|p| *p - Vec3::new(centre[0], centre[1], centre[2]))
+            .collect();
+        for axis in principal_axes(&away, masses) {
+            let turned: Vec<Vec3> = away.iter().map(|d| axis.cross(*d)).collect();
+            let mass: f64 = masses.iter().take(nat).sum();
+            let moment: f64 = turned.iter().zip(masses).map(|(t, m)| m * t.norm2()).sum();
+            if moment <= mass * ON_A_LINE * ON_A_LINE {
+                continue;
             }
-            candidates.push(vector);
+            let along = |(t, m): (&Vec3, &f64)| t.to_array().map(|v| v * m.sqrt());
+            candidates.push(turned.iter().zip(masses).flat_map(along).collect());
         }
     }
 
     orthonormalize(candidates)
+}
+
+/// Atoms no further than this from an axis, in the root mean square (Bohr), are on it.
+const ON_A_LINE: f64 = 5.0e-3;
+
+/// The axes about which the moment of inertia is stationary.
+fn principal_axes(away: &[Vec3], masses: &[f64]) -> [Vec3; 3] {
+    let mut inertia = Matrix::zeros(3, 3);
+    for (d, m) in away.iter().zip(masses) {
+        let r = d.to_array();
+        for i in 0..3 {
+            for j in 0..3 {
+                let one = f64::from(u8::from(i == j));
+                inertia[(i, j)] += m * (one * d.norm2() - r[i] * r[j]);
+            }
+        }
+    }
+    let lab = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ];
+    match crate::linalg::symmetric_eigen(&inertia) {
+        Ok((_, v)) => [0, 1, 2].map(|k| Vec3::new(v[(0, k)], v[(1, k)], v[(2, k)])),
+        Err(_) => lab,
+    }
 }
 
 /// Modified Gram–Schmidt, dropping directions already spanned.

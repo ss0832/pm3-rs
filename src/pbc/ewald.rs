@@ -57,7 +57,6 @@ use crate::math::{Mat3, Vec3};
 use crate::neighbor::{NeighborList, PairImage};
 use crate::special::{erf, erfc, erfcx};
 use std::f64::consts::{PI, TAU};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One point charge participating in the lattice sum.
 ///
@@ -254,7 +253,19 @@ pub struct EwaldContext {
     /// The `α` the kernel was tabulated at, so a mismatched `params` is refused rather than
     /// silently answered with the wrong screening.
     alpha: f64,
+    /// See [`ewald_potentials_cached`].
+    matrix: std::sync::Arc<PotentialMatrix>,
 }
+
+/// The potential at each site for a unit charge at each other one, once it has paid to compute it.
+#[derive(Debug, Default)]
+struct PotentialMatrix {
+    asked: std::sync::atomic::AtomicUsize,
+    rows: std::sync::OnceLock<Vec<f64>>,
+}
+
+/// More sites than this get no [`PotentialMatrix`]: it would take over 30 MB.
+const MATRIX_SITES: usize = 2000;
 
 /// The geometry-only part of one real-space pair term.
 #[derive(Clone, Copy, Debug, Default)]
@@ -285,6 +296,7 @@ impl EwaldContext {
                 n_sites: sites.len(),
                 real_kernel: Vec::new(),
                 alpha: params.alpha,
+                matrix: Default::default(),
             };
         }
         let positions: Vec<Vec3> = sites.iter().map(|s| s.position).collect();
@@ -345,6 +357,7 @@ impl EwaldContext {
             n_sites: sites.len(),
             real_kernel,
             alpha: params.alpha,
+            matrix: Default::default(),
         }
     }
 
@@ -357,52 +370,6 @@ impl EwaldContext {
         } else {
             self.phases[g_index * self.n_sites + site]
         }
-    }
-}
-
-/// Where the time inside a 3D Ewald sum goes, in nanoseconds, cumulative over the process.
-///
-/// The lattice sum is 89–98% of every periodic SCF iteration (`examples/periodic_profile.rs`),
-/// and which *half* of it dominates is not something reading settles: parallelising the
-/// reciprocal sum on the strength of a guess moved a 48-atom iteration from 174 ms to 170 ms.
-/// So the halves are counted rather than argued about. Read with [`profile_snapshot`]; the
-/// counters cost one `Instant::now()` per call and are always on, because a profiler you have
-/// to enable is one nobody enables.
-pub(crate) struct EwaldProfile {
-    pub real: AtomicU64,
-    pub reciprocal: AtomicU64,
-    pub corrections: AtomicU64,
-}
-
-pub(crate) static PROFILE: EwaldProfile = EwaldProfile {
-    real: AtomicU64::new(0),
-    reciprocal: AtomicU64::new(0),
-    corrections: AtomicU64::new(0),
-};
-
-/// `(real, reciprocal, corrections)` in seconds.
-pub(crate) fn profile_snapshot() -> (f64, f64, f64) {
-    let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed) as f64 * 1.0e-9;
-    (
-        read(&PROFILE.real),
-        read(&PROFILE.reciprocal),
-        read(&PROFILE.corrections),
-    )
-}
-
-/// A cursor that charges each elapsed span to a counter and resets.
-struct Stopwatch(std::time::Instant);
-
-impl Stopwatch {
-    fn start() -> Self {
-        Self(std::time::Instant::now())
-    }
-
-    fn lap(&mut self, counter: &AtomicU64) {
-        let now = std::time::Instant::now();
-        let elapsed = now.duration_since(self.0).as_nanos() as u64;
-        counter.fetch_add(elapsed, Ordering::Relaxed);
-        self.0 = now;
     }
 }
 
@@ -475,15 +442,11 @@ pub fn ewald_cached(
     match dimension {
         3 => {
             let mut virial = Mat3::zero();
-            let mut clock = Stopwatch::start();
             real_space(sites, params, &mut out, Some(&mut virial), context);
-            clock.lap(&PROFILE.real);
             reciprocal_3d(cell, sites, params, &mut out, &mut virial, context);
-            clock.lap(&PROFILE.reciprocal);
             self_term(sites, params, &mut out);
             background_3d(cell, sites, params, &mut out, &mut virial);
             remove_excluded_smooth_part(sites, params, &mut out, Some(&mut virial));
-            clock.lap(&PROFILE.corrections);
             out.virial = Some(virial);
         }
         2 => {
@@ -506,8 +469,10 @@ pub fn ewald_cached(
 ///
 /// That is every caller inside a self-consistent field: the gradients are read once, by the
 /// force evaluation, after the density has stopped moving. For an isolated system this takes a
-/// faster route ([`direct_0d_potentials`]); for a periodic one it is [`ewald_cached`] unchanged,
-/// where the reciprocal half already dominates and the saving would not be worth a second path.
+/// faster route ([`direct_0d_potentials`]). For a periodic one it is [`ewald_cached`], until it has
+/// been asked as often as there are sites: the potentials are linear in the charges, so then the
+/// matrix that takes one to the other is worth its price, and each further call is a product with
+/// it. A search for the ground state of a small cell makes tens of thousands of them.
 pub fn ewald_potentials_cached(
     cell: &Cell,
     sites: &[ChargeSite],
@@ -515,7 +480,57 @@ pub fn ewald_potentials_cached(
     context: &EwaldContext,
 ) -> Result<EwaldOutput> {
     if cell.n_periodic() != 0 || sites.is_empty() {
-        return ewald_cached(cell, sites, params, context);
+        let n = sites.len();
+        let known = context.n_sites == n && context.alpha == params.alpha;
+        // A neutral chain gets a term from its dipole besides.
+        let chain = cell.n_periodic() == 1;
+        let neutral = || sites.iter().map(|s| s.charge).sum::<f64>().abs() <= 1.0e-10;
+        if !known || n > MATRIX_SITES || (chain && neutral()) {
+            return ewald_cached(cell, sites, params, context);
+        }
+        let asked = &context.matrix.asked;
+        // In a slab and a chain the matrix costs no more than one sum.
+        let slab = cell.n_periodic() == 2;
+        if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < n && !slab && !chain {
+            return ewald_cached(cell, sites, params, context);
+        }
+        if context.matrix.rows.get().is_none() {
+            let mut one = sites.to_vec();
+            one.iter_mut().for_each(|s| s.charge = 0.0);
+            let mut rows = Vec::with_capacity(n * n);
+            if chain {
+                rows = direct_1d_matrix(cell, sites, params);
+            }
+            for j in (0..n).filter(|_| !chain) {
+                one[j].charge = 1.0;
+                if slab {
+                    let mut out = EwaldOutput::zeros(n);
+                    real_space(&one, params, &mut out, None, context);
+                    self_term(&one, params, &mut out);
+                    remove_excluded_smooth_part(&one, params, &mut out, None);
+                    rows.extend(out.site_potential_ev);
+                } else {
+                    rows.extend(ewald_cached(cell, &one, params, context)?.site_potential_ev);
+                }
+                one[j].charge = 0.0;
+            }
+            if slab {
+                let smooth = reciprocal_2d_matrix(cell, sites, params, context);
+                rows.iter_mut().zip(smooth).for_each(|(r, s)| *r += s);
+            }
+            // Another thread may have been quicker, with the same numbers.
+            let _ = context.matrix.rows.set(rows);
+        }
+        let rows = context.matrix.rows.get().expect("set above");
+        let mut out = EwaldOutput::zeros(n);
+        for (site, row) in sites.iter().zip(rows.chunks_exact(n)) {
+            for (v, m) in out.site_potential_ev.iter_mut().zip(row) {
+                *v += site.charge * m;
+            }
+        }
+        let at_sites = sites.iter().zip(&out.site_potential_ev);
+        out.energy_ev = 0.5 * at_sites.map(|(s, v)| s.charge * v).sum::<f64>();
+        return Ok(out);
     }
     if context.n_sites != sites.len() {
         return Err(Pm3Error::InvalidInput(format!(
@@ -1164,11 +1179,7 @@ fn reciprocal_3d(
     // a regression in the twelfth digit mean something.
     use rayon::prelude::*;
 
-    let chunk = context
-        .gvectors
-        .len()
-        .div_ceil(rayon::current_num_threads().max(1) * 4)
-        .max(1);
+    let chunk = context.gvectors.len().div_ceil(RECIPROCAL_CHUNKS).max(1);
     let partials: Vec<Partial> = context
         .gvectors
         .par_chunks(chunk)
@@ -1266,7 +1277,7 @@ fn self_term(sites: &[ChargeSite], params: &EwaldParams, out: &mut EwaldOutput) 
 ///
 /// Only 3D needs one: its `G = 0` reciprocal term is `1/G²`, which diverges and is dropped,
 /// leaving the monopole unaccounted for. The 2D formulation keeps a finite `G = 0` term that
-/// already *is* the charged sheet, and 1D refuses a charged cell outright.
+/// already *is* the charged sheet, and 1D takes a line charge.
 fn background_3d(
     cell: &Cell,
     sites: &[ChargeSite],
@@ -1401,7 +1412,10 @@ fn reciprocal_2d(
     // E = ½ Σ_{i,j} q_i q_j φ(d_ij) over *all* ordered pairs, i = j included: the smooth part
     // of the potential is regular at the origin, and its self-interaction is what `self_term`
     // then removes.
-    for (i, site_i) in sites.iter().enumerate() {
+    use rayon::prelude::*;
+    let of_site = |site_i: &ChargeSite| {
+        let (mut energy, mut at_site, mut force) = (0.0, 0.0, Vec3::zero());
+        let mut strain = Mat3::zero();
         for site_j in sites.iter() {
             let d = site_j.position - site_i.position;
             let z = d.dot(normal);
@@ -1439,18 +1453,69 @@ fn reciprocal_2d(
             strain_trace -= sheet;
 
             let qq = site_i.charge * site_j.charge;
-            out.energy_ev += 0.5 * PM3_EV * qq * potential;
-            out.site_potential_ev[i] += PM3_EV * site_j.charge * potential;
+            energy += 0.5 * PM3_EV * qq * potential;
+            at_site += PM3_EV * site_j.charge * potential;
             // E = ½ ΣΣ q_i q_j φ(r_j − r_i) with φ even, so ∂E/∂r_k = −Σ_j q_k q_j φ'(d_kj).
-            out.site_gradient[i] -= gradient * (PM3_EV * qq);
+            force -= gradient * (PM3_EV * qq);
 
             let weight = 0.5 * PM3_EV * qq;
             for axis in 0..3 {
-                virial.col[axis] +=
+                strain.col[axis] +=
                     strain_outer.col[axis] * weight + projector.col[axis] * (weight * strain_trace);
             }
         }
+        (energy, at_site, force, strain)
+    };
+    let parts: Vec<(f64, f64, Vec3, Mat3)> = sites.par_iter().map(of_site).collect();
+    for (i, (energy, at_site, force, strain)) in parts.into_iter().enumerate() {
+        out.energy_ev += energy;
+        out.site_potential_ev[i] += at_site;
+        out.site_gradient[i] += force;
+        for axis in 0..3 {
+            virial.col[axis] += strain.col[axis];
+        }
     }
+}
+
+/// The potentials alone of [`reciprocal_2d`], for a unit charge at each site.
+fn reciprocal_2d_matrix(
+    cell: &Cell,
+    sites: &[ChargeSite],
+    params: &EwaldParams,
+    context: &EwaldContext,
+) -> Vec<f64> {
+    use rayon::prelude::*;
+    let periodic = cell.periodic_indices();
+    let normal = cell
+        .vector(periodic[0])
+        .cross(cell.vector(periodic[1]))
+        .normalized();
+    let (area, alpha) = (cell.measure(), params.alpha);
+    let n = sites.len();
+    let of_pair = |i: usize, j: usize| {
+        let d = sites[j].position - sites[i].position;
+        let z = d.dot(normal);
+        let sheet = z * erf(alpha * z) + (-(alpha * z).powi(2)).exp() / (alpha * PI.sqrt());
+        let mut potential = -TAU / area * sheet;
+        for g in &context.gvectors {
+            let magnitude = g.norm();
+            let kernel = slab_kernel(magnitude, z, alpha).0;
+            potential += 2.0 * PI / (area * magnitude) * g.dot(d).cos() * kernel;
+        }
+        PM3_EV * potential
+    };
+    let half: Vec<Vec<f64>> = (0..n)
+        .into_par_iter()
+        .map(|i| (0..=i).map(|j| of_pair(i, j)).collect())
+        .collect();
+    let mut out = vec![0.0; n * n];
+    for (i, row) in half.into_iter().enumerate() {
+        for (j, v) in row.into_iter().enumerate() {
+            out[i * n + j] = v;
+            out[j * n + i] = v;
+        }
+    }
+    out
 }
 
 /// 1D (chain) electrostatics by direct summation **grouped by cell**.
@@ -1594,10 +1659,11 @@ fn direct_1d(
         // `E_line = −Q²(H_N + ln(L/L₀))/L`. Straining the axis by `ε` takes `L → L(1 + ε)`, so
         // `∂E_line/∂ε = Q²(H_N + ln(L/L₀) − 1)/L` — the `−1` from differentiating the logarithm,
         // which a virial derived from the `H_N`-only form would have missed.
-        add_diagonal(
+        let along = axis / length;
+        accumulate_outer(
             &mut virial,
-            periodic_axis,
-            PM3_EV * total * total * (extent - 1.0) / length,
+            along * (PM3_EV * total * total * (extent - 1.0) / length),
+            along,
         );
     }
 
@@ -1623,6 +1689,38 @@ fn direct_1d(
     Ok(())
 }
 
+/// The potentials alone of [`direct_1d`], for a unit charge at each site.
+fn direct_1d_matrix(cell: &Cell, sites: &[ChargeSite], params: &EwaldParams) -> Vec<f64> {
+    use rayon::prelude::*;
+    let axis = cell.vector(cell.periodic_indices()[0]);
+    let length = axis.norm();
+    let images = params.chain_images.max(1);
+    let harmonic: f64 = (1..=images).map(|n| 1.0 / n as f64).sum();
+    let line = -2.0 * (harmonic + (length / CHAIN_REFERENCE_LENGTH).ln()) / length;
+    let of_pair = |i: usize, j: usize| {
+        let d = sites[j].position - sites[i].position;
+        let mut sum = line;
+        if sites[i].owner != sites[j].owner {
+            sum += 1.0 / d.norm();
+        }
+        for n in 1..=images {
+            let shift = axis * n as f64;
+            for d in [d + shift, d - shift] {
+                let r = d.norm();
+                if r > 0.0 {
+                    sum += 1.0 / r;
+                }
+            }
+        }
+        PM3_EV * sum
+    };
+    let n = sites.len();
+    (0..n * n)
+        .into_par_iter()
+        .map(|k| of_pair(k / n, k % n))
+        .collect()
+}
+
 /// Reciprocal-lattice vectors of the periodic subspace with `0 < |G| ≤ gmax`, keeping only one
 /// of each `±G` pair.
 ///
@@ -1635,16 +1733,22 @@ pub(crate) fn reciprocal_vectors_for(cell: &Cell, gmax: f64) -> Vec<Vec3> {
     reciprocal_vectors(cell, gmax)
 }
 
+/// The reciprocal sum is split into this many parts on every machine, so that the last digits do not
+/// depend on the number of threads.
+const RECIPROCAL_CHUNKS: usize = 64;
+
+/// The largest index along reciprocal vector `index` that a vector no longer than `gmax` can have:
+/// `n = G·a/2π`. The length of the reciprocal vector itself would do for a cell with right angles
+/// only; in a slanted one it leaves vectors out.
+pub(crate) fn reciprocal_limit(cell: &Cell, index: usize, gmax: f64) -> i32 {
+    (gmax * cell.vector(index).norm() / (2.0 * PI) + 1.0e-9).floor() as i32
+}
+
 fn reciprocal_vectors(cell: &Cell, gmax: f64) -> Vec<Vec3> {
     let basis = cell.reciprocal_basis();
     let mut limits = [0i32; 3];
-    for (index, b) in &basis {
-        let length = b.norm();
-        limits[*index] = if length > 0.0 {
-            (gmax / length).ceil() as i32
-        } else {
-            0
-        };
+    for index in cell.periodic_indices() {
+        limits[index] = reciprocal_limit(cell, index, gmax);
     }
     let vector_of = |index: usize| -> Vec3 {
         basis
@@ -1698,6 +1802,42 @@ fn add_diagonal(m: &mut Mat3, axis: usize, value: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The potentials from [`PotentialMatrix`] and those of the sums, in one, two and three
+    /// dimensions and with sites on one atom.
+    #[test]
+    fn the_matrix_gives_what_the_sums_give() {
+        let at = |x: f64, y: f64, z: f64, charge: f64, owner: usize| ChargeSite {
+            position: Vec3::new(x, y, z),
+            charge,
+            owner,
+        };
+        let sites = [
+            at(0.1, 0.2, 0.3, 0.7, 0),
+            at(0.1, 0.9, 0.3, -0.4, 0),
+            at(2.5, -1.0, 1.5, 0.9, 1),
+            at(-1.5, 2.0, -2.0, -0.5, 2),
+        ];
+        for pbc in [[true, false, false], [true, true, false], [true; 3]] {
+            let cell = Cell::new(
+                Vec3::new(8.0, 0.5, 0.0),
+                Vec3::new(-1.0, 9.0, 0.4),
+                Vec3::new(0.3, 0.0, 10.0),
+                pbc,
+            )
+            .unwrap();
+            let params = EwaldParams::for_cell(&cell, 1.0e-10);
+            let context = EwaldContext::build(&cell, &sites, &params);
+            let sum = ewald_cached(&cell, &sites, &params, &context).unwrap();
+            for _ in 0..6 {
+                let fast = ewald_potentials_cached(&cell, &sites, &params, &context).unwrap();
+                assert!((fast.energy_ev - sum.energy_ev).abs() < 1.0e-9, "{pbc:?}");
+                for (a, b) in fast.site_potential_ev.iter().zip(&sum.site_potential_ev) {
+                    assert!((a - b).abs() < 1.0e-9, "{pbc:?} {a} {b}");
+                }
+            }
+        }
+    }
     use crate::pbc::ewald_reference::{
         direct_energy, direct_potentials, surface_dipole_energy, RefSite,
     };

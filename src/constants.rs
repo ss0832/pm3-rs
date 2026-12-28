@@ -58,6 +58,12 @@ pub const fn stress_tol_to_au(ev_per_angstrom3: f64) -> f64 {
     ev_per_angstrom3 * BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM
 }
 
+/// The same for a system periodic in `dimensions` directions, where a stress is the energy per
+/// volume, per area or per length.
+pub fn stress_tol_to_au_in(value: f64, dimensions: usize) -> f64 {
+    value * BOHR_TO_ANGSTROM.powi(dimensions as i32)
+}
+
 /// Dipole conversion: one electron·Bohr in Debye.
 /// MOPAC (`dipole.F90`) computes point-charge dipoles as `4.803 * charge * Å`;
 /// the atomic-unit equivalent used here is `e·a0 → Debye`.

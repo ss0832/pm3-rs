@@ -5,7 +5,7 @@ The crate exposes the full PM3 model as a library (`pm3_rs`). Add it to a projec
 
 ```toml
 [dependencies]
-pm3-rs = "0.1"
+pm3-rs = { path = "../pm3-rs" }   # the unpacked source
 ```
 
 ## Units
@@ -221,13 +221,11 @@ slab's vacuum thickness cannot affect a result. `PeriodicResult` mirrors
 A chain reports its axis, a slab its two in-plane components, and both put exact
 zeros in the non-periodic directions.
 
-**`gamma_margin` decides whether the result means anything.** It is the
-narrowest periodic width minus `PeriodicOptions::short_range_cutoff`, and it
-must be positive: one k-point substitutes `P(Γ)` for `P(0, T)` at every image,
-which is exact only when no image lies inside the exchange range. A cell one
-Bohr too narrow converges cleanly to an answer wrong by tens of eV. See
-[`pbc.md`](pbc.md) for the derivation, the measured numbers, and the treatment
-of charged cells, corrections, and reduced dimensionality.
+**`gamma_margin` says whether Γ alone is exact.** It is the narrowest periodic
+width minus 14 Bohr. Where it is negative a sampling
+error is left, which grows as the cell gets narrower; compare with a mesh or a
+larger supercell. See [`pbc.md`](pbc.md) for the measured numbers, and for the
+treatment of charged cells, corrections, and reduced dimensionality.
 
 ## Phonons at a wavevector
 
@@ -280,15 +278,15 @@ let full = static_dielectric_tensor(&molecule, &params, &options, &periodic)?;
 // much of the ionic sum is missing, and three is the acoustic branch.
 
 let mut d = pm3_rs::dynamical_matrix(&molecule, &params, &options, &periodic, [0.0; 3])?;
-add_non_analytic(&mut d, &z, eps, [1.0, 0.0, 0.0], &molecule)?;   // LO-TO
+add_non_analytic(&mut d, &molecule, Vec3::new(1.0, 0.0, 0.0), &z, eps)?;   // LO-TO
 
 let fc = ForceConstants::from_supercell(&molecule, &params, &options, &periodic, [2, 2, 2])?;
 let bands = fc.band_structure(&q_path(&corners, 12))?;            // one Hessian
 ```
 
 All Γ-point paths, and all of them only as good as the ground state under them:
-a `gamma_margin` at or below zero means one k-point cannot represent the cell,
-and the response inherits that silently.
+with a negative `gamma_margin` the sampling error of the ground state is in the
+response too.
 
 `berry_polarization` reaches `Z*` by a different formalism entirely and exists
 to check the above. Take differences through `BerryPolarization::difference` —
@@ -331,7 +329,7 @@ std::fs::write("water.molden", molden_string(&mol, &params, &scf)?)?;
 `dipole_derivatives` costs **three** coupled-perturbed solves, not `3N`: the
 interchange theorem trades the nuclear perturbations for the field ones. The
 same operator backs the reported dipole and the external-field coupling, which
-is what makes `μ = −∂E/∂F` hold by construction rather than by coincidence.
+is what makes `μ = ∂E/∂F` hold by construction rather than by coincidence.
 
 An external field is `Pm3Options::field`, in eV/Bohr with the sign that makes
 `E = E₀ + μ·F`, and reaches the energy, the analytic gradient and the analytic
@@ -345,7 +343,8 @@ parameters, and non-convergence.
 
 ## Command-line interface
 
-The crate also ships a CLI (`pm3_rs_cli`):
+The crate also ships a CLI. `cargo build` names it `pm3_rs_cli`, `pip install`
+`pm3-rs`:
 
 ```bash
 pm3_rs_cli energy      water.xyz --method pm3-d3h4 --charge 0 --multiplicity 1

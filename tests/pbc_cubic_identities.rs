@@ -109,6 +109,8 @@ fn options() -> (Pm3Parameters, Pm3Options, PeriodicOptions) {
         Pm3Parameters::standard().unwrap(),
         Pm3Options {
             max_scf: 500,
+            e_tol: 1.0e-11,
+            p_tol: 1.0e-9,
             ..Pm3Options::default()
         },
         PeriodicOptions::default(),

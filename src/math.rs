@@ -129,6 +129,12 @@ impl Mat3 {
     pub fn zero() -> Self {
         Self::from_columns(Vec3::zero(), Vec3::zero(), Vec3::zero())
     }
+    /// Row `i`.
+    #[inline]
+    pub fn row(self, i: usize) -> Vec3 {
+        let at = |v: Vec3| v.to_array()[i];
+        Vec3::new(at(self.col[0]), at(self.col[1]), at(self.col[2]))
+    }
     #[inline]
     pub fn mul_vec(self, v: Vec3) -> Vec3 {
         self.col[0] * v.x + self.col[1] * v.y + self.col[2] * v.z

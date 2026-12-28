@@ -39,6 +39,7 @@ pub mod hamiltonian;
 pub mod hessian;
 pub mod integrals;
 pub mod integrals_d;
+pub mod interrupt;
 pub mod ir;
 pub mod linalg;
 pub mod math;
@@ -50,10 +51,14 @@ pub mod overlap;
 pub mod overlap_numeric;
 pub mod params;
 pub mod pbc;
+#[cfg(kani)]
+mod proofs;
 pub mod repulsion;
 pub mod rigid;
 pub mod rotations;
 pub mod scf;
+mod scf_engine;
+mod scramble;
 pub mod special;
 pub mod system;
 
@@ -102,7 +107,7 @@ pub use pbc::kscf::{
     band_structure, kpoint_gradient, run_kpoints, BandStructure, KpointGradient, KpointOptions,
     KpointResult, Magnetization,
 };
-pub use pbc::lo_to::{add_non_analytic, non_analytic_term};
+pub use pbc::lo_to::{add_non_analytic, longitudinal_limit_on_mesh, non_analytic_term};
 pub use pbc::optimize::{relax, CellRelaxation, PeriodicOptOptions, PeriodicOptResult};
 pub use pbc::phonon::{build_supercell, cartesian_q, q_path, ForceConstants};
 pub use scf::{run_pm3, Pm3Calculator, Pm3Options, Pm3Result, Reference, ScfAccelerator};

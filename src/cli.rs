@@ -88,7 +88,7 @@ fn parse_pbc(value: &str) -> Result<[bool; 3], String> {
 }
 
 fn cli_usage() -> &'static str {
-    r#"Usage: pm3_rs_cli <command> file.xyz [options]
+    r#"Usage: pm3-rs <command> file.xyz [options]
 
 PM3 calculations on a standard XYZ geometry (Angstrom).
 
@@ -103,7 +103,8 @@ Commands
                marked; --coefficients adds the coefficient matrix
   molden       write <input>.molden: orbitals, energies and occupations for a viewer
   ir           harmonic frequencies with infrared intensities (km/mol)
-  stress       stress tensor (eV/Bohr^3); needs --cell
+  stress       stress tensor (eV/Bohr^3; a slab per area, a chain per length);
+               needs --cell
   phonons      phonon frequencies; Gamma-point, or at --q by DFPT; needs --cell
   bands        electronic band structure along a default path; needs --cell
   phonon-bands phonon dispersion from supercell force constants; needs --cell
@@ -123,7 +124,9 @@ Options
   --method <name>         pm3 | pm3-d3 | pm3-d3h4 | pm3-d3h4x, each optionally +mmok
   --no-diis               disable SCF acceleration
   --cell <a[,b,c[,...]]>  cell in Angstrom: one number (cubic), three
-                          (orthorhombic), or nine (lattice vectors as rows)
+                          (orthorhombic), or nine (lattice vectors as rows).
+                          Without it, Lattice="..." and pbc="..." in the
+                          comment line of the XYZ file count
   --pbc <axes>            which directions are periodic; default all three.
                           `1,0,1`, `101`, `xz`, `x,z` and `true,false,true` all
                           mean the same thing. `none` is an isolated cell
@@ -149,7 +152,9 @@ Options
   --max-steps <n>         optimizer iteration cap
   --force-tol <f>         convergence on the largest force, eV/Angstrom
   --stress-tol <s>        convergence on the largest stress, eV/Angstrom^3
-  --pressure <p>          external pressure in eV/Angstrom^3; minimizes E + PV
+  --pressure <p>          external pressure in eV/Angstrom^3; minimizes E + PV.
+                          Both need --relax-cell, and are per Angstrom^2 for a
+                          slab and per Angstrom for a chain
   --rigid-ion             with --q, leave the electronic response out: the
                           fixed-density half of D(q) alone
   --supercell <n1,n2,n3>  replication for `phonon-bands`: the force constants
@@ -169,7 +174,7 @@ Options
                           charges, and is only meaningful at a relaxed geometry
   --dc <radius>           divide-and-conquer buffer radius in Angstrom
   --dc-core <radius>      divide-and-conquer core radius in Angstrom (default 3.2)
-  --field <x,y,z>         uniform electric field in V/Angstrom; molecular only
+  --field <x,y,z>         uniform electric field in V/Angstrom; with a cell, only finite-field
 
 A Gamma-point periodic run reports its Gamma margin: the cell width minus the
 exchange cutoff. It must be positive, or one k-point is not enough and the answer
@@ -235,8 +240,40 @@ struct Cli {
     /// Divide-and-conquer buffer radius in Angstrom; `None` leaves the method off.
     dc_buffer: Option<f64>,
     dc_core: f64,
-    /// A uniform external field in volts per Angstrom; None leaves it off. Molecular only.
+    /// A uniform external field in volts per Angstrom; None leaves it off.
     field: Option<crate::Vec3>,
+}
+
+/// An optimization that ran out of steps has written its last geometry, and fails: a script reads
+/// the exit code and not what was printed.
+fn unfinished(converged: bool, steps: usize) -> Result<(), Box<dyn std::error::Error>> {
+    if converged {
+        return Ok(());
+    }
+    Err(format!("the optimization did not converge in {steps} steps").into())
+}
+
+/// The options that a cell in the comment line of the input stands for, unless there is a `--cell`.
+fn with_lattice(argv: &[String]) -> Vec<String> {
+    let mut out = argv.to_vec();
+    let named = |name: &str| argv.iter().any(|a| a == name);
+    let molecule = argv
+        .get(2)
+        .filter(|_| !named("--cell"))
+        .and_then(|path| Molecule::from_xyz_file(path, 0.0).ok());
+    if let Some(cell) = molecule.and_then(|m| m.cell) {
+        let numbers: Vec<String> = (cell.to_rows().iter().flatten())
+            .map(|x| format!("{:?}", x / ANGSTROM_TO_BOHR))
+            .collect();
+        out.extend(["--cell".to_string(), numbers.join(",")]);
+        if !named("--pbc") {
+            let axes: String = (cell.pbc.iter())
+                .map(|&p| if p { '1' } else { '0' })
+                .collect();
+            out.extend(["--pbc".to_string(), axes]);
+        }
+    }
+    out
 }
 
 /// Turn `--cell` into a [`Cell`], in Angstrom like the XYZ input.
@@ -524,6 +561,38 @@ fn parse_args(argv: &[String]) -> Result<Cli, String> {
         | "dielectric" | "berry" | "finite-field" => {}
         _ => return Err(format!("unknown command: {command}\n\n{}", cli_usage())),
     }
+    // An option that a command does not read would look as if it had been honoured.
+    let given = |name: &str| argv.iter().skip(3).any(|a| a == name);
+    let periodic_optimize = command == "optimize" && cell.is_some() && dc_buffer.is_none();
+    let unread = [
+        ("--max-steps", command == "optimize"),
+        ("--force-tol", command == "optimize"),
+        ("--stress-tol", periodic_optimize),
+        ("--pressure", periodic_optimize),
+        ("--relax-cell", periodic_optimize),
+        ("--fixed-cell", periodic_optimize),
+        ("--coefficients", command == "orbitals"),
+        ("--strings", command == "berry"),
+    ];
+    for (name, read) in unread {
+        if given(name) && !read {
+            let what = if command == "optimize" && !periodic_optimize {
+                "optimize without a cell"
+            } else {
+                command.as_str()
+            };
+            return Err(format!(
+                "{name} means nothing to {what}, which would ignore it"
+            ));
+        }
+    }
+    if !matches!(relax_cell, Some(true)) && (given("--stress-tol") || given("--pressure")) {
+        return Err(
+            "--stress-tol and --pressure act on the lattice vectors, which move with --relax-cell \
+             only"
+                .to_owned(),
+        );
+    }
     // `--dc` covers the energy, the charges and the geometry — the paths a partitioned density
     // actually has. It used to be accepted with *every* command and then answered a single point
     // regardless: `optimize big.xyz --dc 4.8` printed an energy, wrote no `.pm3opt.xyz`,
@@ -573,6 +642,13 @@ fn parse_args(argv: &[String]) -> Result<Cli, String> {
         return Err(
             "--lo-to is the direction the `q -> 0` limit is taken along, so it needs a --q to be \
              the limit of. Pass --q 0,0,0 for the limit itself."
+                .to_owned(),
+        );
+    }
+    if lo_to.is_some() && q.is_some_and(|q| q.iter().any(|x| (x - x.round()).abs() > 1.0e-9)) {
+        return Err(
+            "--lo-to is the direction of the limit q -> 0 and goes with --q 0,0,0; the matrix at \
+             any other wavevector has the long-range field in it already"
                 .to_owned(),
         );
     }
@@ -846,7 +922,7 @@ fn run_extended(
                 buffer
             );
             println!("Optimized geometry: {}", output.display());
-            return Ok(());
+            return unfinished(result.converged, result.iterations);
         }
         if molecule.cell.is_some() {
             let r = crate::run_dc_gamma(molecule, params, options, &periodic, &dc)?;
@@ -860,6 +936,9 @@ fn run_extended(
             println!("Largest subsystem:     {} orbitals", r.largest_subsystem);
             println!("Dropped pairs:         {}", r.dropped_pairs);
             println!("Gamma margin:          {:.4} Bohr", r.gamma_margin);
+            if cli.command == "charges" {
+                println!("Mulliken charges:      {:?}", r.charges);
+            }
         } else {
             let r = crate::run_dc(molecule, params, options, &dc)?;
             println!("Total energy:          {:.12} eV", r.total_ev);
@@ -871,6 +950,9 @@ fn run_extended(
             println!("Subsystems:            {}", r.n_subsystems);
             println!("Largest subsystem:     {} orbitals", r.largest_subsystem);
             println!("Dropped pairs:         {}", r.dropped_pairs);
+            if cli.command == "charges" {
+                println!("Mulliken charges:      {:?}", r.charges);
+            }
         }
         return Ok(());
     }
@@ -917,9 +999,8 @@ fn run_extended(
                 println!("Gamma margin:          {:.4} Bohr", r.gamma_margin);
                 if r.gamma_margin <= 0.0 {
                     eprintln!(
-                        "warning: the cell is narrower than the exchange cutoff, so one k-point \
-                         is not enough here and this energy is wrong however cleanly the SCF \
-                         converged. Use --kpts or a larger supercell; see docs/pbc.md."
+                        "note: this cell is narrow, and one k-point leaves out how the orbitals of \
+                         neighbouring cells combine. Compare with --kpts 2,2,2; see docs/pbc.md."
                     );
                 }
                 if cli.command == "charges" {
@@ -947,7 +1028,11 @@ fn run_extended(
             }
             match stress {
                 Some(s) => {
-                    println!("Stress (eV/Bohr^3):");
+                    println!(
+                        "Stress ({}):",
+                        ["", "eV/Bohr", "eV/Bohr^2", "eV/Bohr^3"]
+                            [molecule.cell.map_or(3, |c| c.n_periodic())]
+                    );
                     for alpha in 0..3 {
                         println!(
                             "  {:+.10} {:+.10} {:+.10}",
@@ -972,14 +1057,24 @@ fn run_extended(
                 let matrix = if cli.rigid_ion {
                     crate::rigid_ion_dynamical_matrix(molecule, params, options, &periodic, q_frac)?
                 } else if let Some(mesh) = &kopt {
-                    crate::pbc::dfpt::dynamical_matrix_on_mesh(
-                        molecule, params, options, &periodic, mesh, q_frac,
-                    )?
+                    match cli.lo_to {
+                        Some(d) => crate::longitudinal_limit_on_mesh(
+                            molecule,
+                            params,
+                            options,
+                            &periodic,
+                            mesh,
+                            crate::Vec3::new(d[0], d[1], d[2]),
+                        )?,
+                        None => crate::pbc::dfpt::dynamical_matrix_on_mesh(
+                            molecule, params, options, &periodic, mesh, q_frac,
+                        )?,
+                    }
                 } else {
                     crate::dynamical_matrix(molecule, params, options, &periodic, q_frac)?
                 };
                 let mut matrix = matrix;
-                if let Some(direction) = cli.lo_to {
+                if let Some(direction) = cli.lo_to.filter(|_| kopt.is_none()) {
                     // The Born charges and `ε∞` the term is built from, computed here rather
                     // than asked for, because a caller who has to supply them separately can
                     // supply ones from a different geometry.
@@ -1233,6 +1328,7 @@ fn run_extended(
             // Atoms only unless asked, which is what this path has always done. Changing the
             // default would change the answer of a command that already worked.
             let variable = cli.relax_cell.unwrap_or(false);
+            let dimensions = molecule.cell.map_or(3, |c| c.n_periodic());
             let opt = crate::PeriodicOptOptions {
                 max_iter: cli.max_steps.unwrap_or(defaults.max_iter),
                 // eV/Angstrom in, eV/Bohr inside -- see the helpers, which exist because
@@ -1243,11 +1339,11 @@ fn run_extended(
                     .unwrap_or(defaults.gtol),
                 stress_tol: cli
                     .stress_tol
-                    .map(crate::constants::stress_tol_to_au)
+                    .map(|v| crate::constants::stress_tol_to_au_in(v, dimensions))
                     .unwrap_or(defaults.stress_tol),
                 pressure: cli
                     .pressure
-                    .map(crate::constants::stress_tol_to_au)
+                    .map(|v| crate::constants::stress_tol_to_au_in(v, dimensions))
                     .unwrap_or(defaults.pressure),
                 cell: if variable {
                     crate::CellRelaxation::Variable
@@ -1279,7 +1375,7 @@ fn run_extended(
             );
             println!(
                 "Largest force:         {:.8} eV/Angstrom",
-                result.gradient.max_gradient / ANGSTROM_TO_BOHR
+                result.gradient.max_gradient * ANGSTROM_TO_BOHR
             );
             if let Some(stress) = result.gradient.stress {
                 let worst = stress
@@ -1289,8 +1385,9 @@ fn run_extended(
                     .map(f64::abs)
                     .fold(0.0_f64, f64::max);
                 println!(
-                    "Largest stress:        {:.8} eV/Angstrom^3",
-                    worst / ANGSTROM_TO_BOHR.powi(3)
+                    "Largest stress:        {:.8} {}",
+                    worst * ANGSTROM_TO_BOHR.powi(dimensions as i32),
+                    ["", "eV/Angstrom", "eV/Angstrom^2", "eV/Angstrom^3"][dimensions]
                 );
             }
             if let Some(cell) = result.molecule.cell {
@@ -1305,6 +1402,7 @@ fn run_extended(
                 }
             }
             println!("Wrote {}", out.display());
+            unfinished(result.converged, result.iterations)?;
         }
         "hessian" => {
             let h = crate::periodic_hessian(molecule, params, options, &periodic)?;
@@ -1404,7 +1502,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         "optimize" => {
-            let result = optimize(&molecule, &params, &options, &OptOptions::default())?;
+            let defaults = OptOptions::default();
+            let opt = OptOptions {
+                max_iter: cli.max_steps.unwrap_or(defaults.max_iter),
+                gtol: cli
+                    .force_tol
+                    .map(crate::constants::force_tol_to_au)
+                    .unwrap_or(defaults.gtol),
+                ..defaults
+            };
+            let result = optimize(&molecule, &params, &options, &opt)?;
             let input = Path::new(&cli.path);
             let stem = input
                 .file_stem()
@@ -1422,6 +1529,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 result.scf.heat_of_formation_kcal
             );
             println!("Optimized geometry: {}", output.display());
+            unfinished(result.converged, result.iterations)?;
         }
         "orbitals" => {
             let result = run_pm3(&molecule, &params, &options)?;
@@ -1610,7 +1718,7 @@ pub fn main_with_args(argv: &[String]) -> i32 {
         println!("pm3-rs {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    match parse_args(argv) {
+    match parse_args(&with_lattice(argv)) {
         Ok(cli) => match run(cli) {
             Ok(()) => 0,
             Err(err) => {

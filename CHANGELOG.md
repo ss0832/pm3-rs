@@ -1,5 +1,72 @@
 # Changelog
 
+## 1.0.0
+
+pm3-rs is feature-complete as of this version. No further features will be added. Every number
+that was compared, was compared with MOPAC 23.2.5 with the keyword `NOMM`.
+
+### Results that change
+
+Molecules:
+
+* The SCF starts from several densities, leaves a solution that is a saddle point, and keeps the
+  lowest. Of 1999 molecules, ions, radicals and random clusters, 0.2.5 did not converge 180 and
+  ended above MOPAC in 250; now all converge and five end above. In those five a Na, Ga or In atom
+  of MOPAC's solution holds several electrons too many, or the difference is 1.4 kcal/mol.
+  States with more than 2.2 electrons beyond neutral on one atom are not looked for.
+* PM3-D3H4X uses the halogen parameters published for it. It had those of another variant, and
+  added the term to covalent bonds.
+* The H4 term has no step at a donor–hydrogen distance of 1.15 Å.
+* Molecules with `Cb` do not depend on the order of the atoms.
+* `+mmok` picks the amide bonds that MOPAC picks.
+* Linear molecules have 3N−5 vibrations in any orientation, and in a field the rotations that it
+  leaves free are taken out and no others.
+* Infrared intensities of open shells in which one spin has nothing to respond with include the
+  response of the other.
+* The public `analytic_gradient` includes the correction terms.
+
+Crystals, chains and slabs:
+
+* Exchange goes to the nearest image of each pair of atoms, shared smoothly between images that are
+  equally near. It was counted for every image with one density, and energies of small cells at Γ, and of
+  crystals with a coarse mesh, were off by eV, some collapsing under relaxation.
+* The SCF starts from several densities at Γ and on a mesh. Silicon with a 2×2×2 mesh and a chain
+  of polyacetylene were eV too high.
+* Lattice sums of oblique cells are complete. Results do not depend on the lattice vectors chosen
+  or on the cell in which an atom is written.
+* The stress of slabs and chains has the units and axes of the periodic directions, and the
+  relaxation of a cell moves along these.
+* Phonons at q ≠ 0 agree with those of the supercell, and their limit at small q is the
+  longitudinal one. They missed the interaction of an atom with its own images.
+* `phonon_bands` uses the nearest image of each pair for the phase. Between the wavevectors that
+  the supercell holds, the frequencies were wrong, the slope at Γ by up to a factor of two.
+* Without smearing the response fills the same number of bands at every wavevector. Phonons of the
+  primitive cell of silicon away from Γ occupied too many. A mesh that finds no gap is refused.
+* Born charges and `ε∞` use the position operator of the crystal and do not depend on the cell in
+  which an atom is written.
+* Berry phases of neighbouring strings are on one branch. Their mean could be off by a fraction of
+  the polarization quantum.
+* `kpts`, `smearing`, `magnetization`, `+mmok` and a field are applied or refused, never ignored.
+  Response properties of a metal are refused.
+
+Divide-and-conquer:
+
+* It sees the nearest image across a cell boundary, finds the ground state of the full SCF for one
+  subsystem, and includes the amide term of `+mmok`.
+* A partition that makes no sense, or levels that are partly filled where they must not be, are
+  errors.
+
+### Interfaces
+
+* The ASE calculator implements `set` and `todict`, and refuses unknown arguments.
+* The command line reads `Lattice=` from extended XYZ files, honours `--max-steps` and
+  `--force-tol`, refuses options that a command does not use, and ends with a nonzero status
+  where a calculation did not converge.
+* An XYZ file holds one structure; surplus lines are an error, and `+3` is no longer read as Li.
+* Impossible charges and multiplicities are errors.
+* Ctrl-C interrupts a calculation, and other Python threads run during one.
+* The extension is built with pyo3 0.30.
+
 ## 0.2.5
 
 A broad oracle, and the three defects it found.

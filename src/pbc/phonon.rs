@@ -63,6 +63,9 @@ pub struct ForceConstants {
     supercell: [usize; 3],
     /// Atoms in the primitive cell.
     nat: usize,
+    /// For each block and each pair of atoms in it, the translations that bring the second atom
+    /// nearest to the first.
+    nearest: Vec<Vec<Vec<[i32; 3]>>>,
 }
 
 /// The primitive cells of an `n₁ × n₂ × n₃` supercell, in a fixed order.
@@ -139,6 +142,48 @@ pub fn build_supercell(primitive: &Molecule, supercell: [usize; 3]) -> Result<Mo
     Ok(out)
 }
 
+/// The translations equal to `t` up to the supercell for which atom `b` is nearest to atom `a`.
+///
+/// A supercell of `N` cells cannot tell `Φ(T)` from `Φ(T + N)`. The force constant is that of the
+/// nearest image: `Φ(N − 1)` is what the neighbour at `−1` does. With its phase taken at `N − 1`,
+/// everything between the commensurate wavevectors is wrong, the slope of the acoustic branches
+/// twofold with four cells.
+fn nearest_images(
+    primitive: &Molecule,
+    cell: &crate::cell::Cell,
+    supercell: [usize; 3],
+    t: [i32; 3],
+    a: usize,
+    b: usize,
+) -> Vec<[i32; 3]> {
+    let apart = primitive.atoms[b].position - primitive.atoms[a].position;
+    let reach = |i: usize| if cell.pbc[i] { -3..=3 } else { 0..=0 };
+    let mut found: Vec<([i32; 3], f64)> = Vec::new();
+    // Atoms may be written down several cells away, so begin with the nearest corner.
+    let home: [i32; 3] = {
+        let mut home = [0; 3];
+        for (i, along) in cell.reciprocal_basis() {
+            let turns = along.dot(apart) / std::f64::consts::TAU + f64::from(t[i]);
+            home[i] = -(turns / supercell[i] as f64).round() as i32;
+        }
+        home
+    };
+    for n0 in reach(0) {
+        for n1 in reach(1) {
+            for n2 in reach(2) {
+                let n = [n0, n1, n2];
+                let t = [0, 1, 2].map(|i| t[i] + (home[i] + n[i]) * supercell[i] as i32);
+                let shift = (0..3).filter(|&i| t[i] != 0);
+                let d = shift.fold(apart, |d, i| d + cell.vector(i) * f64::from(t[i]));
+                found.push((t, d.norm()));
+            }
+        }
+    }
+    let least = found.iter().map(|f| f.1).fold(f64::INFINITY, f64::min);
+    found.retain(|f| f.1 < least + 1.0e-4);
+    found.into_iter().map(|f| f.0).collect()
+}
+
 impl ForceConstants {
     /// Read `Φ(0, T)` off an `n₁ × n₂ × n₃` supercell's Γ-point Hessian.
     ///
@@ -155,6 +200,13 @@ impl ForceConstants {
             Pm3Error::InvalidInput("force constants need a periodic cell".to_string())
         })?;
         let big = build_supercell(primitive, supercell)?;
+        // Those of the options are per primitive cell, too.
+        let copies = supercell.iter().product::<usize>();
+        let options = &Pm3Options {
+            charge: options.charge * copies as f64,
+            multiplicity: options.multiplicity.saturating_sub(1) * copies + 1,
+            ..options.clone()
+        };
         let hessian = crate::pbc::hessian::periodic_hessian(&big, params, options, periodic)?;
 
         let nat = primitive.atoms.len();
@@ -177,6 +229,14 @@ impl ForceConstants {
             blocks.push((*offset, block));
         }
         blocks.sort_by_key(|(t, _)| *t);
+        let nearest = blocks
+            .iter()
+            .map(|(t, _)| {
+                (0..nat * nat)
+                    .map(|k| nearest_images(primitive, &cell, supercell, *t, k / nat, k % nat))
+                    .collect()
+            })
+            .collect();
 
         let masses = primitive
             .atoms
@@ -190,6 +250,7 @@ impl ForceConstants {
             cell,
             supercell,
             nat,
+            nearest,
         })
     }
 
@@ -201,14 +262,20 @@ impl ForceConstants {
         let ndof = 3 * self.nat;
         let mut matrix = CMatrix::zeros(ndof, ndof);
         // In sorted order. See the module note on determinism.
-        for (t, block) in &self.blocks {
-            let angle = std::f64::consts::TAU
-                * (q_frac[0] * t[0] as f64 + q_frac[1] * t[1] as f64 + q_frac[2] * t[2] as f64);
-            let (sin, cos) = angle.sin_cos();
-            for i in 0..ndof {
-                for j in 0..ndof {
-                    let value = block[(i, j)];
-                    matrix[(i, j)] += faer::c64::new(value * cos, value * sin);
+        for ((_, block), nearest) in self.blocks.iter().zip(&self.nearest) {
+            for (pair, images) in nearest.iter().enumerate() {
+                // The mean over the images that are equally near.
+                let mut phase = faer::c64::new(0.0, 0.0);
+                for t in images {
+                    let turns: f64 = (0..3).map(|i| q_frac[i] * f64::from(t[i])).sum();
+                    let (sin, cos) = (std::f64::consts::TAU * turns).sin_cos();
+                    phase += faer::c64::new(cos, sin) * (1.0 / images.len() as f64);
+                }
+                let (a, b) = (pair / self.nat, pair % self.nat);
+                for i in 3 * a..3 * a + 3 {
+                    for j in 3 * b..3 * b + 3 {
+                        matrix[(i, j)] += phase * block[(i, j)];
+                    }
                 }
             }
         }

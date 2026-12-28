@@ -75,6 +75,16 @@ impl Matrix {
         self.matmul_par(other, faer::Par::Seq)
     }
 
+    /// `self^T · other`, at the global parallelism.
+    pub fn transpose_matmul(&self, other: &Matrix) -> Matrix {
+        self.matmul_with_transposes(other, true, false, faer::get_global_parallelism())
+    }
+
+    /// `self · other^T`, at the global parallelism.
+    pub fn matmul_transpose(&self, other: &Matrix) -> Matrix {
+        self.matmul_with_transposes(other, false, true, faer::get_global_parallelism())
+    }
+
     /// Compute `self^T · other` without materializing `self^T`.
     pub fn transpose_matmul_seq(&self, other: &Matrix) -> Matrix {
         self.matmul_with_transposes(other, true, false, faer::Par::Seq)
